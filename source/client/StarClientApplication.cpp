@@ -2494,7 +2494,7 @@ void ClientApplication::updateRunning(float dt) {
     buildingItemEquipped = tileOrLiquidEquipped || is<ObjectItem>(primaryItem)
         || (!primaryItem && is<ObjectItem>(altItem));
     m_mainInterface->setBuildingHudVisible(tileOrLiquidEquipped);
-    buildPlaceBackground = m_mainInterface->buildPlaceBackground();
+    buildPlaceBackground = tileOrLiquidEquipped && m_mainInterface->buildPlaceBackground();
     // Mining tools, Matter Manipulator, placed blocks, or non-weapon held items suppress auto-aim/auto-turn,
     // while holding a combat weapon in either hand (e.g. 1H sword + shield/flashlight) allows lock-on.
     manualAimBlocked = !combatItemEquipped && (bool)(primaryItem || altItem);
