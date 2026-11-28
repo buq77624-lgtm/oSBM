@@ -31,7 +31,7 @@ android {
     androidResources.ignoreAssetsPatterns.add('packed.pak')
 
     defaultConfig {
-        applicationId "com.devoflife.osbm.android"
+        applicationId "com.starbound.mobile.cn"
         minSdk 26
         targetSdk 34
         versionCode osbmVersionCode
@@ -80,8 +80,10 @@ android {
 
     packagingOptions {
         jniLibs {
-            // Compress native libraries in APK to reduce distribution size.
-            useLegacyPackaging true
+            // Store native libraries uncompressed and page-aligned in APK so
+            // Android can mmap libmain.so directly without extraction/decompression
+            // overhead on install and cold launch.
+            useLegacyPackaging false
         }
     }
 
@@ -90,7 +92,7 @@ android {
     applicationVariants.all { variant ->
         variant.outputs.all {
             def typeSuffix = variant.buildType.name == "release" ? "" : "-${variant.buildType.name}"
-            outputFileName = "oSBM-${osbmVersion}-android-${osbmAbiSuffix}${typeSuffix}.apk"
+            outputFileName = "星界边境-${osbmVersion}-android-${osbmAbiSuffix}${typeSuffix}.apk"
         }
     }
 

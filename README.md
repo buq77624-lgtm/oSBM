@@ -21,6 +21,16 @@
   </p>
 </div>
 
+> [!WARNING]
+> **声明 / Disclaimer（AI 辅助生成 · 个人学习交流分支）**
+>
+> 本仓库基于上游 [RohanBhattacharyya/oSBM](https://github.com/RohanBhattacharyya/oSBM) 与 [OpenStarbound](https://github.com/OpenStarbound/OpenStarbound) 进行二次修改。**本分支新增功能与改动主要通过 AI 辅助生成，仅用于个人学习与技术交流**，不代表上游官方品质，也不保证长期维护或完全无 Bug。
+>
+> 本分支主要实验性改动包括：
+> - **平板触控与战斗辅助**：界面缩放适配、星盘轮盘 / 物质枪小星盘 / 锁定轮盘、自动索敌与物质枪自动吸附光标、背包快捷分配栏、硬件马达振动反馈等。
+> - **200+ Mod 启动加速与多包管理**：并行打开资产源、`.sbmcache` 类着色器预编译二进制启动缓存、可选常驻内存缓存、多 Mod 包独立开关与缓存管理。
+> - **Android 独立包名共存**：使用独立包名 `com.starbound.mobile.cn` 与应用名称“星界边境”，可与原版 OpenStarbound 并存安装。
+
 You **must** own a copy of Starbound. Base game assets are not provided for very obvious reasons.
 
 The code is worked on whenever I have the spare time. Contributions and issues are welcome!
