@@ -147,11 +147,27 @@ PanePtr PaneManager::getPaneAt(Vec2I const& position) const {
   return {};
 }
 
+namespace {
+WidgetPtr findActiveWidgetAt(Widget* root, Vec2I const& pos) {
+  if (!root || !root->active())
+    return {};
+  for (size_t i = root->numChildren(); i > 0; --i) {
+    auto child = root->getChildNum(i - 1);
+    if (!child || !child->active() || !child->inMember(pos))
+      continue;
+    if (auto nested = findActiveWidgetAt(child.get(), pos))
+      return nested;
+    return child;
+  }
+  return {};
+}
+} // namespace
+
 bool PaneManager::pointInScrollableArea(Vec2I const& position) const {
   auto pane = getPaneAt(position);
   if (!pane)
     return false;
-  WidgetPtr child = pane->getChildAt(position);
+  WidgetPtr child = findActiveWidgetAt(pane.get(), position);
   if (!child)
     return false;
   if (as<SliderBarWidget>(child) || as<ScrollBar>(child))
