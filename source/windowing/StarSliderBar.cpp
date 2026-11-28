@@ -132,12 +132,13 @@ void SliderBarWidget::update(float dt) {
 
   if (m_jogDragActive) {
     auto clampedPos = clamp<float>(m_jogDragPos[0], gridLow, gridHigh);
-    float clampedPercent = (clampedPos - gridLow) / (gridHigh - gridLow);
-    setVal(clampedPercent * (m_high - m_low));
+    float clampedPercent = (clampedPos - gridLow) / std::max(1.0f, gridHigh - gridLow);
+    setVal(clamp<int>((int)std::lround(clampedPercent * (m_high - m_low)) + m_low, m_low, m_high));
   }
 
   if (m_updateJog) {
-    float percent = (float)m_val / (m_high - m_low);
+    float span = std::max(1, m_high - m_low);
+    float percent = (float)(m_val - m_low) / span;
 
     float jogPos = (gridHigh - gridLow) * percent + gridLow - m_jog->size()[0] * 0.5;
 
@@ -155,11 +156,21 @@ bool SliderBarWidget::sendEvent(InputEvent const& event) {
   }
 
   if (m_enabled) {
-    if (event.is<MouseButtonDownEvent>()) {
-      if (m_jog->inMember(*context()->mousePosition(event))) {
+    if (event.is<MouseButtonDownEvent>() && event.get<MouseButtonDownEvent>().mouseButton == MouseButton::Left) {
+      Vec2I mousePos = *context()->mousePosition(event);
+      bool onSpinner = (m_leftButton && m_leftButton->inMember(mousePos))
+          || (m_rightButton && m_rightButton->inMember(mousePos));
+      RectI trackHit = m_grid->screenBoundRect().padded(Vec2I(4, 6));
+      if (m_jog->inMember(mousePos) || (!onSpinner && trackHit.contains(mousePos))) {
         focus();
-        m_jogDragPos = *context()->mousePosition(event) - screenPosition();
+        m_jogDragPos = mousePos - screenPosition();
         m_jogDragActive = true;
+        float gridLow = m_grid->position()[0];
+        float gridHigh = gridLow + std::max(1, m_grid->size()[0]);
+        float clampedPos = clamp<float>(m_jogDragPos[0], gridLow, gridHigh);
+        float clampedPercent = (clampedPos - gridLow) / (gridHigh - gridLow);
+        setVal(clamp<int>((int)std::lround(clampedPercent * (m_high - m_low)) + m_low, m_low, m_high));
+        return true;
       }
     }
 

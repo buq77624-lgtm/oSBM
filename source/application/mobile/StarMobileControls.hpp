@@ -21,6 +21,12 @@ struct SafeAreaInsets {
   }
 };
 
+enum class MobileTouchLayout {
+  Legacy,
+  Revamped,
+  Tablet
+};
+
 enum class DirectTouchGestureMode {
   // Cursor jumps to and tracks the finger's absolute screen position (the
   // long-standing behavior, kept as the default so upgrading users see no
@@ -46,6 +52,9 @@ enum class MobileTouchActionKind {
   BodyTech,
   TouchAimModeCycle,
   OverlayVisibilityCycle,
+  AutoAimToggle,
+  PauseToggle,
+  ManipulatorWheel,
   None
 };
 
@@ -62,6 +71,7 @@ struct MobileTouchAction {
 
 struct MobileTouchConfig {
   bool revamped = true;
+  bool tabletMode = false;
   bool enabled = true;
   bool directTouchGestures = true;
   DirectTouchGestureMode directTouchGestureMode = DirectTouchGestureMode::Touchscreen;
@@ -73,6 +83,26 @@ struct MobileTouchConfig {
   // the cursor.
   MobileTouchAction directTouchSingleAction = MobileTouchAction{MobileTouchActionKind::MouseButton, Key::Space, MouseButton::Left};
   MobileTouchAction directTouchTwoFingerAction = MobileTouchAction{MobileTouchActionKind::MouseButton, Key::Space, MouseButton::Right};
+  // Relative cursor sensitivity/acceleration for Touchpad mode and drag-to-aim
+  // buttons (0.0f acceleration = strictly linear 1:1 tracking).
+  float touchpadSensitivity = 1.0f;
+  float touchpadAcceleration = 0.0f;
+  // When true, direct-touch gestures starting in the left movement zone only
+  // pass taps through instead of hijacking aim on slight thumb slips.
+  bool touchpadRightZoneOnly = false;
+  // Vertical upward cursor offset in dp applied only to gameplay Touchscreen
+  // direct-touch aiming so the user's fingertip does not hide the target block.
+  float touchCursorOffsetY = 0.0f;
+  // Draws a high-contrast state-colored virtual crosshair reticle (plus a
+  // subtle finger-to-cursor tether when direct-touch offset is active).
+  bool enhancedAimReticle = false;
+  // Centers touch joysticks on the initial touch point within their hitbox.
+  bool floatingJoysticks = false;
+  // Deflection threshold [0.0f..1.0f] at which the revamped/tablet aim stick
+  // starts firing selected hands (0.0f = immediate past deadzone, 1.0f = aim only).
+  float aimStickAutoFireThreshold = 0.0f;
+  // Multiplier applied to the directional aim stick's cursor radius.
+  float directionalAimRadiusScale = 1.0f;
   // Whether the aim cursor is drawn while aiming with a joystick -- the
   // touch-screen's built-in aim-joystick element, or a physical controller's
   // aim stick (mirrored into MobileGamepadConfig, see there). Single source
@@ -86,6 +116,15 @@ struct MobileTouchConfig {
   float gyroSensitivity = 1.0f;
   bool gyroInvertX = false;
   bool gyroInvertY = false;
+  bool tapToInteract = false;
+  bool autoAimAssist = false;
+  float autoAimRange = 16.0f;
+  bool autoTurnWithMovement = false;
+  bool autoAttackOnLock = false;
+  bool pauseOnInventory = false;
+  bool hideTopRightHud = false;
+  bool hapticsEnabled = true;
+  float hapticStrength = 1.25f;
 };
 
 enum class MobileGamepadStickMode {
@@ -122,6 +161,8 @@ enum class MobileTouchElementKind {
   AimJoystick,
   Button,
   DPad,
+  HotbarSlider,
+  TargetWheel,
   // Passive display, not a touch target: skipped entirely by hit-testing.
   PerformanceCounter
 };
@@ -161,6 +202,11 @@ struct MobileTouchElement {
   PerformanceCounterMode perfCounterMode = PerformanceCounterMode::Fps;
   String sprite;
   bool hideWhenWindowsOpen = false;
+  // For Button elements: holding and sliding the button's finger beyond a
+  // small deadband steers the virtual cursor relatively (Touchpad-style).
+  bool dragToAim = false;
+  // For HotbarSlider elements: lays out slots 1-6 vertically instead of horizontally.
+  bool vertical = false;
 };
 
 struct MobileGamepadBinding {
@@ -180,14 +226,37 @@ MobileTouchAction mouseAction(MouseButton button);
 MobileTouchAction wheelAction(bool up);
 MobileTouchAction gyroToggleAction();
 MobileTouchAction gamepadAimModeToggleAction();
+MobileTouchAction autoAimToggleAction();
+
+struct MobileCombatState {
+  bool inWorld = false;
+  Vec2F playerScreenPos;
+  bool hasLockTarget = false;
+  Vec2F targetScreenPos;
+  bool targetInAutoAttackRange = false;
+  bool hasInteractTarget = false;
+  Vec2F interactScreenPos;
+  bool manualAimBlocked = false;
+  bool combatItemEquipped = false;
+  bool chargeWeaponEquipped = false;
+  bool buildingItemEquipped = false;
+  bool buildPlaceBackground = false;
+  bool manualTargetLocked = false;
+};
 MobileTouchAction actionWheelAction();
 MobileTouchAction inventoryWheelAction();
 MobileTouchAction uiNavigationAction(UiNavigationDirection direction);
+MobileTouchAction pauseToggleAction();
+MobileTouchAction manipulatorWheelAction();
 MobileTouchAction noneAction();
 String pressModeName(MobileTouchPressMode mode);
 MobileTouchPressMode pressModeFromName(String const& name, MobileTouchPressMode def = MobileTouchPressMode::Hold);
 String perfCounterModeName(PerformanceCounterMode mode);
 PerformanceCounterMode perfCounterModeFromName(String const& name, PerformanceCounterMode def = PerformanceCounterMode::Fps);
+String touchLayoutName(MobileTouchLayout layout);
+MobileTouchLayout touchLayoutFromName(String const& name, MobileTouchLayout def = MobileTouchLayout::Revamped);
+void applyTabletPresetConfig(MobileTouchConfig& config);
+std::vector<MobileTouchElement> defaultTouchElements(MobileTouchLayout layout);
 std::vector<MobileTouchElement> defaultTouchElements(bool revamped = true);
 String touchElementSprite(MobileTouchElement const& element, bool held = false, unsigned aimMode = 0, unsigned hotbarGroup = 0);
 std::vector<MobileGamepadBinding> defaultGamepadBindings();
@@ -223,15 +292,24 @@ public:
   void setGameplayActive(bool active);
   void setInterfaceObstructed(bool obstructed);
   void setHotbarGroup(unsigned group);
+  void setHotbarSlot(int slot);
   void setFacingLeft(bool left);
+  void setCombatState(MobileCombatState const& state);
+  void setHudHitTest(std::function<bool(Vec2F const&)> test);
+  void setInteractTapHandler(std::function<bool(Vec2F const&)> handler);
   void setTextureLoader(std::function<uintptr_t(String const&)> loader);
   void setHudVisibilityHandler(std::function<void(bool)> handler);
+  void setPauseToggleHandler(std::function<void()> handler);
+  void setManipulatorWheelHandler(std::function<void(bool, bool, bool, Vec2F const&, Vec2F const&)> handler);
+  void setHapticHandler(std::function<void(int, int)> handler);
+  void snapCursorToGamePos(Vec2F const& gameCanvasPos);
   void setGyroAvailable(bool available);
   void setElements(std::vector<MobileTouchElement> elements);
   void beginFrame();
   void endFrame();
   void appendGeneratedEvents(List<InputEvent>& outEvents);
   bool gyroSensorRequested() const;
+  bool autoAimRuntimeActive() const;
   void setGyroInput(std::array<float, 3> const& data, bool hasData, SDL_DisplayOrientation orientation);
   bool processSdlEvent(SDL_Event const& event);
   void cancelAll();

@@ -81,13 +81,19 @@ String normalizeLauncherLocale(String locale) {
   if (language.empty())
     return DefaultLauncherLocale;
 
+  String script;
   String region;
-  if (parts.size() >= 2)
-    region = parts.at(1).toUpper();
+  for (size_t i = 1; i < parts.size(); ++i) {
+    auto const& part = parts.at(i);
+    if (part.size() == 4 && script.empty())
+      script = part.toLower();
+    else if ((part.size() == 2 || part.size() == 3) && region.empty())
+      region = part.toUpper();
+  }
 
   if (region.empty()) {
     if (language == "zh")
-      region = "CN";
+      region = (script == "hant") ? "TW" : "CN";
     else if (language == "en")
       region = "US";
   }
@@ -124,9 +130,25 @@ StringMap<String> loadLauncherLangFile(String const& path) {
   return out;
 }
 
+namespace {
+  std::mutex g_staticTranslationsMutex;
+  StringMap<String> g_staticTranslations;
+  bool g_staticTranslationsSet = false;
+}
+
+void setLauncherStaticTranslations(StringMap<String> translations) {
+  std::lock_guard<std::mutex> lock(g_staticTranslationsMutex);
+  g_staticTranslations = std::move(translations);
+  g_staticTranslationsSet = true;
+}
+
 String launcherTextStatic(String const& key, String const& fallback) {
-  static StringMap<String> translations = loadLauncherLangFile(File::relativeTo(LauncherLangDirectory, strf("{}.lang", DefaultLauncherLocale)));
-  if (auto value = translations.ptr(key))
+  std::lock_guard<std::mutex> lock(g_staticTranslationsMutex);
+  if (!g_staticTranslationsSet) {
+    g_staticTranslations = loadLauncherLangFile(File::relativeTo(LauncherLangDirectory, strf("{}.lang", DefaultLauncherLocale)));
+    g_staticTranslationsSet = true;
+  }
+  if (auto value = g_staticTranslations.ptr(key))
     return *value;
   return fallback.empty() ? key : fallback;
 }

@@ -10,8 +10,30 @@
 #include "StarOrderedSet.hpp"
 #include "StarJsonExtra.hpp"
 #include "StarShadersMenu.hpp"
+#include <algorithm>
+#include <cmath>
 
 namespace Star {
+
+namespace {
+
+template <typename ListType, typename DistFn>
+size_t closestListIndex(ListType const& list, DistFn&& distFn) {
+  if (list.empty())
+    return 0;
+  size_t bestIndex = 0;
+  auto bestDist = distFn(list[0]);
+  for (size_t i = 1; i < list.size(); ++i) {
+    auto d = distFn(list[i]);
+    if (d < bestDist) {
+      bestDist = d;
+      bestIndex = i;
+    }
+  }
+  return bestIndex;
+}
+
+}
 
 GraphicsMenu::GraphicsMenu(PaneManager* manager,UniverseClientPtr client)
   : m_paneManager(manager) {
@@ -26,7 +48,10 @@ GraphicsMenu::GraphicsMenu(PaneManager* manager,UniverseClientPtr client)
         applyWindowSettings();
       });
   reader.registerCallback("resSlider", [=](Widget*) {
-      Vec2U res = m_resList[fetchChild<SliderBarWidget>("resSlider")->val()];
+      if (m_resList.empty())
+        return;
+      size_t idx = clamp<size_t>(fetchChild<SliderBarWidget>("resSlider")->val(), 0, m_resList.size() - 1);
+      Vec2U res = m_resList[idx];
       m_localChanges.set("fullscreenResolution", jsonFromVec2U(res));
 #if STAR_SYSTEM_ANDROID || STAR_SYSTEM_IOS
       // On mobile the physical window always stays fullscreen, so the
@@ -38,20 +63,33 @@ GraphicsMenu::GraphicsMenu(PaneManager* manager,UniverseClientPtr client)
       syncGui();
     });
   reader.registerCallback("interfaceScaleSlider", [=](Widget*) {
+      if (m_interfaceScaleList.empty())
+        return;
       auto interfaceScaleSlider = fetchChild<SliderBarWidget>("interfaceScaleSlider");
-      m_localChanges.set("interfaceScale", m_interfaceScaleList[interfaceScaleSlider->val()]);
+      size_t idx = clamp<size_t>(interfaceScaleSlider->val(), 0, m_interfaceScaleList.size() - 1);
+      float scale = m_interfaceScaleList[idx];
+      m_localChanges.set("interfaceScale", scale);
+      Root::singleton().configuration()->set("interfaceScale", scale);
       syncGui();
     });
   reader.registerCallback("zoomSlider", [=](Widget*) {
+      if (m_zoomList.empty())
+        return;
       auto zoomSlider = fetchChild<SliderBarWidget>("zoomSlider");
-      m_localChanges.set("zoomLevel", m_zoomList[zoomSlider->val()]);
-      Root::singleton().configuration()->set("zoomLevel", m_zoomList[zoomSlider->val()]);
+      size_t idx = clamp<size_t>(zoomSlider->val(), 0, m_zoomList.size() - 1);
+      float zoom = m_zoomList[idx];
+      m_localChanges.set("zoomLevel", zoom);
+      Root::singleton().configuration()->set("zoomLevel", zoom);
       syncGui();
     });
   reader.registerCallback("cameraSpeedSlider", [=](Widget*) {
+      if (m_cameraSpeedList.empty())
+        return;
       auto cameraSpeedSlider = fetchChild<SliderBarWidget>("cameraSpeedSlider");
-      m_localChanges.set("cameraSpeedFactor", m_cameraSpeedList[cameraSpeedSlider->val()]);
-      Root::singleton().configuration()->set("cameraSpeedFactor", m_cameraSpeedList[cameraSpeedSlider->val()]);
+      size_t idx = clamp<size_t>(cameraSpeedSlider->val(), 0, m_cameraSpeedList.size() - 1);
+      float speed = m_cameraSpeedList[idx];
+      m_localChanges.set("cameraSpeedFactor", speed);
+      Root::singleton().configuration()->set("cameraSpeedFactor", speed);
       syncGui();
     });
   reader.registerCallback("speechBubbleCheckbox", [=](Widget*) {
@@ -128,16 +166,31 @@ GraphicsMenu::GraphicsMenu(PaneManager* manager,UniverseClientPtr client)
   Json paneLayout = config.get("paneLayout");
 
   m_interfaceScaleList = jsonToFloatList(assets->json("/interface/windowconfig/graphicsmenu.config:interfaceScaleList"));
+#if STAR_SYSTEM_ANDROID || STAR_SYSTEM_IOS
+  {
+    float maxSafeScale = std::max(2.0f, GuiContext::singleton().windowHeight() / 320.0f);
+    List<float> filtered;
+    for (float s : m_interfaceScaleList) {
+      if (s <= 0.0f || s <= maxSafeScale + 0.15f)
+        filtered.append(s);
+    }
+    if (!filtered.empty())
+      m_interfaceScaleList = std::move(filtered);
+  }
+#endif
   m_resList = jsonToVec2UList(assets->json("/interface/windowconfig/graphicsmenu.config:resolutionList"));
   m_zoomList = jsonToFloatList(assets->json("/interface/windowconfig/graphicsmenu.config:zoomList"));
   m_cameraSpeedList = jsonToFloatList(assets->json("/interface/windowconfig/graphicsmenu.config:cameraSpeedList"));
 
   reader.construct(paneLayout, this);
 
-  fetchChild<SliderBarWidget>("interfaceScaleSlider")->setRange(0, m_interfaceScaleList.size() - 1, 1);
-  fetchChild<SliderBarWidget>("resSlider")->setRange(0, m_resList.size() - 1, 1);
-  fetchChild<SliderBarWidget>("zoomSlider")->setRange(0, m_zoomList.size() - 1, 1);
-  fetchChild<SliderBarWidget>("cameraSpeedSlider")->setRange(0, m_cameraSpeedList.size() - 1, 1);
+  auto setSliderRange = [](SliderBarWidgetPtr const& slider, size_t count) {
+    slider->setRange(0, count > 0 ? (int)count - 1 : 0, 1);
+  };
+  setSliderRange(fetchChild<SliderBarWidget>("interfaceScaleSlider"), m_interfaceScaleList.size());
+  setSliderRange(fetchChild<SliderBarWidget>("resSlider"), m_resList.size());
+  setSliderRange(fetchChild<SliderBarWidget>("zoomSlider"), m_zoomList.size());
+  setSliderRange(fetchChild<SliderBarWidget>("cameraSpeedSlider"), m_cameraSpeedList.size());
 
   initConfig();
   syncGui();
@@ -196,51 +249,38 @@ void GraphicsMenu::initConfig() {
 }
 
 void GraphicsMenu::syncGui() {
-  Vec2U res = jsonToVec2U(m_localChanges.get("fullscreenResolution"));
+  Vec2U res = m_localChanges.get("fullscreenResolution").isType(Json::Type::Array)
+      ? jsonToVec2U(m_localChanges.get("fullscreenResolution"))
+      : Vec2U{1280, 720};
   auto resSlider = fetchChild<SliderBarWidget>("resSlider");
-  auto resIt = std::lower_bound(m_resList.begin(), m_resList.end(), res, [&](Vec2U const& a, Vec2U const& b) {
-      return a[0] * a[1] < b[0] * b[1]; // sort by number of pixels
+  size_t resIndex = closestListIndex(m_resList, [&](Vec2U const& a) {
+      return std::abs((int64_t)a[0] * (int64_t)a[1] - (int64_t)res[0] * (int64_t)res[1]);
     });
-  if (resIt != m_resList.end()) {
-    size_t resIndex = resIt - m_resList.begin();
-    resIndex = std::min(resIndex, m_resList.size() - 1);
-    resSlider->setVal(resIndex, false);
-  } else {
-    resSlider->setVal(m_resList.size() - 1);
-  }
+  resSlider->setVal((int)resIndex, false);
   fetchChild<LabelWidget>("resValueLabel")->setText(strf("{}x{}", res[0], res[1]));
 
   auto interfaceScaleSlider = fetchChild<SliderBarWidget>("interfaceScaleSlider");
-  auto interfaceScale = m_localChanges.get("interfaceScale").optFloat().value();
-  auto interfaceScaleIt = std::lower_bound(m_interfaceScaleList.begin(), m_interfaceScaleList.end(), interfaceScale);
-  if (interfaceScaleIt != m_interfaceScaleList.end()) {
-    size_t scaleIndex = interfaceScaleIt - m_interfaceScaleList.begin();
-    interfaceScaleSlider->setVal(std::min(scaleIndex, m_interfaceScaleList.size() - 1), false);
-  } else {
-    interfaceScaleSlider->setVal(m_interfaceScaleList.size() - 1);
-  }
-  fetchChild<LabelWidget>("interfaceScaleValueLabel")->setText(interfaceScale != 0 ? toString(interfaceScale) : "AUTO");
+  float interfaceScale = m_localChanges.get("interfaceScale").optFloat().value(0.0f);
+  size_t scaleIndex = closestListIndex(m_interfaceScaleList, [&](float a) {
+      return std::abs(a - interfaceScale);
+    });
+  interfaceScaleSlider->setVal((int)scaleIndex, false);
+  fetchChild<LabelWidget>("interfaceScaleValueLabel")->setText(interfaceScale != 0.0f ? toString(interfaceScale) : "AUTO");
 
   auto zoomSlider = fetchChild<SliderBarWidget>("zoomSlider");
-  auto zoomLevel = m_localChanges.get("zoomLevel").toFloat();
-  auto zoomIt = std::lower_bound(m_zoomList.begin(), m_zoomList.end(), zoomLevel);
-  if (zoomIt != m_zoomList.end()) {
-    size_t zoomIndex = zoomIt - m_zoomList.begin();
-    zoomSlider->setVal(std::min(zoomIndex, m_zoomList.size() - 1), false);
-  } else {
-    zoomSlider->setVal(m_zoomList.size() - 1);
-  }
+  float zoomLevel = m_localChanges.get("zoomLevel").optFloat().value(3.0f);
+  size_t zoomIndex = closestListIndex(m_zoomList, [&](float a) {
+      return std::abs(a - zoomLevel);
+    });
+  zoomSlider->setVal((int)zoomIndex, false);
   fetchChild<LabelWidget>("zoomValueLabel")->setText(strf("{}x", zoomLevel));
 
   auto cameraSpeedSlider = fetchChild<SliderBarWidget>("cameraSpeedSlider");
-  auto cameraSpeedFactor = m_localChanges.get("cameraSpeedFactor").toFloat();
-  auto speedIt = std::lower_bound(m_cameraSpeedList.begin(), m_cameraSpeedList.end(), cameraSpeedFactor);
-  if (speedIt != m_cameraSpeedList.end()) {
-    size_t speedIndex = speedIt - m_cameraSpeedList.begin();
-    cameraSpeedSlider->setVal(std::min(speedIndex, m_cameraSpeedList.size() - 1), false);
-  } else {
-    cameraSpeedSlider->setVal(m_cameraSpeedList.size() - 1);
-  }
+  float cameraSpeedFactor = m_localChanges.get("cameraSpeedFactor").optFloat().value(1.0f);
+  size_t speedIndex = closestListIndex(m_cameraSpeedList, [&](float a) {
+      return std::abs(a - cameraSpeedFactor);
+    });
+  cameraSpeedSlider->setVal((int)speedIndex, false);
   fetchChild<LabelWidget>("cameraSpeedValueLabel")->setText(strf("{}x", cameraSpeedFactor));
 
   fetchChild<ButtonWidget>("speechBubbleCheckbox")->setChecked(m_localChanges.get("speechBubbles").toBool());

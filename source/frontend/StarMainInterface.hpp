@@ -8,6 +8,9 @@
 #include "StarInterfaceCursor.hpp"
 #include "StarMainInterfaceTypes.hpp"
 #include "StarWarping.hpp"
+#include "StarDrawable.hpp"
+
+#include <functional>
 
 namespace Star {
 
@@ -72,12 +75,48 @@ public:
   MainInterfacePaneManager* paneManager();
 
   bool escapeDialogOpen() const;
+  bool inventoryOpen() const;
+  bool actionWheelOpen() const;
+
+  void setMobilePaused(bool paused);
+  void setMobilePauseResumeHandler(std::function<void()> cb);
+  void setHideTopRightMainBar(bool hide);
+
+  struct MobileLockCandidate {
+    EntityId entityId = NullEntityId;
+    bool isHostile = true;
+    bool isSelected = false;
+    bool reachable = false;
+    float healthRatio = 1.0f;
+    float distance = 0.0f;
+    String label;
+    List<Drawable> portrait;
+  };
+
+  void setMobileTargetWheelCandidates(List<MobileLockCandidate> candidates);
+  void setMobileTargetSelectHandler(std::function<void(EntityId, bool)> handler);
+  // Placement of the in-game Target Lock wheel (normPos is in top-down
+  // normalized touch-layout coordinates, as edited in the touch preview).
+  void setMobileTargetWheelConfig(bool enabled, Vec2F normPos, float size, bool vertical);
+
+  // Last non-essential custom bar slot held by the player, restored by the
+  // Matter Manipulator wheel's "Holster" hub.
+  void setLastCustomBarIndex(CustomBarIndex index);
+
+  // Block placement [FG / BG] layer pill.
+  void setBuildingHudVisible(bool visible);
+  bool buildPlaceBackground() const;
+
+  // Matter Manipulator mini-astrolabe (driven by the mobile MM touch button).
+  void handleMmWheelEvent(bool open, bool confirm, bool cancel, Vec2F const& direction, Vec2F const& anchorNorm);
+  bool mmWheelOpen() const;
 
   void openCraftingWindow(Json const& config, EntityId sourceEntityId = NullEntityId);
   void openMerchantWindow(Json const& config, EntityId sourceEntityId = NullEntityId);
   void togglePlainCraftingWindow();
 
   bool windowsOpen() const;
+  bool pointHitsHud(Vec2F const& mousePos) const;
 
   MerchantPanePtr activeMerchantPane() const;
 
@@ -157,7 +196,8 @@ private:
     MatterManipulator,
     SwapHotbar,
     Deploy,
-    BeamDown
+    BeamDown,
+    EscapeMenu
   };
 
   struct ActionWheelItem {
@@ -186,8 +226,52 @@ private:
   void renderSpecialDamageBar();
   void renderMainBar();
   void renderActionWheel();
+  void renderMobilePauseBadge();
+  void renderInventoryQuickDock();
+  void renderMobileTargetWheel();
+  void renderBuildingModeBadge();
+  void renderManipulatorWheel();
   void renderWindows();
   void renderDebug();
+
+  void actionWheelMetrics(Vec2F& center, float& outerRadius, float& innerRadius) const;
+  RectF mobilePauseBadgeRect() const;
+  RectF invDockPanelRect() const;
+  RectF invDockCellRect(size_t cellIndex) const;
+
+  struct MobileTargetMedallion {
+    EntityId entityId = NullEntityId;
+    bool isHostile = true;
+    Vec2F center;
+    float radius = 0.0f;
+    RectF badgeRect;
+    size_t candidateIndex = 0;
+  };
+  List<MobileTargetMedallion> mobileTargetWheelLayout() const;
+  bool mobileTargetWheelVisible() const;
+
+  bool buildingModeBadgeVisible() const;
+  RectF buildingModeBadgeRect() const;
+
+  struct MmWheelItem {
+    String label;
+    Maybe<EssentialItem> essential;
+    bool upgrade = false;
+    ItemPtr item;
+    String icon;
+    bool enabled = true;
+  };
+  List<MmWheelItem> mmWheelItems() const;
+  void mmWheelMetrics(Vec2F& center, float& outerRadius, float& innerRadius) const;
+  // Returns the sector under the given offset from the wheel center, or none
+  // for the hub / outside region.
+  Maybe<size_t> mmWheelSectorAt(Vec2F const& offset, float outerRadius, float innerRadius, size_t count) const;
+  bool mmWheelHolsterAvailable() const;
+  void activateMmWheelSector(size_t index);
+  void activateMmWheelHub();
+  void closeMmWheel();
+
+  void drawFittedItemIcon(ItemPtr const& item, Vec2F const& center, float maxDrawSize, bool secondaryIcon, Vec4B tint, bool drawBorder = true);
 
   void updateCursor();
   void renderCursor();
@@ -274,6 +358,7 @@ private:
   int64_t m_barsRecordingFrame = 0;
   int64_t m_barsRenderFrame = 0;
   int64_t m_lastBarsRenderTimeUs = 0;
+  float m_lastBarsInterfaceScale = 0.0f;
   Vec2I m_cursorScreenIPos{};
   bool m_cursorVisible = true;
   ItemSlotWidgetPtr m_cursorItem;
@@ -292,10 +377,38 @@ private:
 
   bool m_disableHud = false;
   bool m_actionWheelActive = false;
+  bool m_actionWheelPointerDown = false;
   ActionWheelType m_actionWheelType = ActionWheelType::Actions;
   Maybe<size_t> m_actionWheelSelection;
   Vec2F m_actionWheelDirection;
   bool m_mobileDirectionalAimActive = false;
+
+  bool m_mobilePaused = false;
+  bool m_mobilePauseBadgePointerDown = false;
+  std::function<void()> m_mobilePauseResumeHandler;
+  bool m_hideTopRightMainBar = false;
+
+  bool m_invDockSecondary = false;
+  bool m_invDockClearMode = false;
+  bool m_invDockPointerDown = false;
+
+  List<MobileLockCandidate> m_mobileLockCandidates;
+  std::function<void(EntityId, bool)> m_mobileTargetSelectHandler;
+  Maybe<EntityId> m_mobileTargetWheelPointerId;
+  bool m_mobileTargetWheelEnabled = true;
+  Vec2F m_mobileTargetWheelPos{0.76f, 0.15f};
+  float m_mobileTargetWheelSize = 1.0f;
+  bool m_mobileTargetWheelVertical = false;
+
+  bool m_buildingHudVisible = false;
+  bool m_buildPlaceBackground = false;
+  bool m_buildBadgePointerDown = false;
+
+  bool m_mmWheelActive = false;
+  Vec2F m_mmWheelAnchorNorm{0.945f, 0.14f};
+  Maybe<size_t> m_mmWheelSelection;
+  bool m_mmWheelPointerDown = false;
+  Maybe<CustomBarIndex> m_lastCustomBarIndex;
 
   String m_lastCommand;
 

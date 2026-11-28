@@ -8,21 +8,31 @@
 
 namespace Star {
 
-// Leave room for the mobile HUD's corner buttons without overriding the
-// player's UI scale. Smaller windows may need a smaller hotbar.
-inline float mobileHotbarScale(float windowWidth, float barWidth) {
+// Leave room for the top-left player portrait/bars (154u) and, when visible,
+// the top-right corner buttons (88u) so the hotbar stays flush at the top edge
+// without overlapping corner HUD widgets or dropping into the gameplay view.
+inline float mobileHotbarScale(float windowWidth, float barWidth, bool topRightBarHidden = false) {
   if (barWidth <= 0)
     return 1.0f;
-  float margins = std::min(96.0f, windowWidth * 0.4f);
-  float scale = std::clamp((windowWidth - margins) / barWidth, 0.1f, 1.0f);
+  float leftInset = 154.0f;
+  float rightInset = topRightBarHidden ? 10.0f : 88.0f;
+  float availW = std::max(120.0f, windowWidth - leftInset - rightInset);
+  float scale = std::clamp(availW / barWidth, 0.45f, 1.0f);
   // Limit texture variants while a desktop window is dragged between sizes.
-  return std::max(0.1f, std::floor(scale * 64.0f) / 64.0f);
+  return std::max(0.45f, std::floor(scale * 64.0f) / 64.0f);
 }
 
-inline Vec2I mobileHotbarOffset(float windowWidth, float fullBarWidth) {
-  // Below the player HUD, center within the area to the left of the right
-  // corner buttons (8-unit left inset, 88-unit right inset).
-  return windowWidth < fullBarWidth + 320 ? Vec2I{-40, -100} : Vec2I{};
+inline Vec2I mobileHotbarOffset(float windowWidth, float fullBarWidth, bool topRightBarHidden = false) {
+  float leftInset = 154.0f;
+  float rightInset = topRightBarHidden ? 10.0f : 88.0f;
+  float scale = mobileHotbarScale(windowWidth, fullBarWidth, topRightBarHidden);
+  float scaledW = fullBarWidth * scale;
+  float centeredLeft = (windowWidth - scaledW) * 0.5f;
+  float maxLeft = std::max(leftInset, windowWidth - rightInset - scaledW);
+  if (centeredLeft >= leftInset && centeredLeft <= maxLeft)
+    return Vec2I{};
+  float clampedLeft = std::clamp(centeredLeft, leftInset, maxLeft);
+  return Vec2I{(int)std::lround(clampedLeft - centeredLeft), 0};
 }
 
 // Scale the asset-space layout before constructing widgets. Rendering and hit

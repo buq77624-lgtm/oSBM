@@ -24,6 +24,7 @@ public:
   void update(float dt) override;
 
   void swapHotbar();
+  void setTopRightBarHidden(bool hidden) { m_topRightBarHidden = hidden; }
 
   Maybe<String> cursorOverride(Vec2I const& screenPosition) override;
 
@@ -48,6 +49,7 @@ private:
   Json m_baseConfig;
   float m_layoutScale = 1.0f;
   unsigned m_fullLayoutWidth = 0;
+  bool m_topRightBarHidden = false;
 
   Vec2I m_actionBarSelectOffset;
   StringList m_switchSounds;

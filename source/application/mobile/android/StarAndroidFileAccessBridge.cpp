@@ -567,4 +567,30 @@ void AndroidFileAccessBridge::getSafeAreaInsets(unsigned* top, unsigned* left, u
 #endif
 }
 
+void AndroidFileAccessBridge::triggerHaptic(int durationMs, int amplitude) {
+#ifdef STAR_SYSTEM_ANDROID
+  JNIEnv* env = jniEnv();
+  if (!env)
+    return;
+
+  auto cls = mainActivityClass(env);
+  if (!cls)
+    return;
+
+  jmethodID method = env->GetStaticMethodID(cls.get(), "triggerHaptic", "(II)V");
+  if (!method) {
+    if (env->ExceptionCheck())
+      env->ExceptionClear();
+    return;
+  }
+
+  env->CallStaticVoidMethod(cls.get(), method, (jint)durationMs, (jint)amplitude);
+  if (env->ExceptionCheck())
+    env->ExceptionClear();
+#else
+  (void)durationMs;
+  (void)amplitude;
+#endif
+}
+
 }

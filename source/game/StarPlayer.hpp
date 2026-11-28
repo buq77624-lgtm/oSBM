@@ -243,6 +243,7 @@ public:
   void refreshHumanoid() const;
   // Refresh worn equipment from the inventory
   void refreshEquipment();
+  void refreshEquipmentWhilePaused();
 
   PlayerBlueprintsPtr blueprints() const;
   bool addBlueprint(ItemDescriptor const& descriptor, bool showFailure = false);

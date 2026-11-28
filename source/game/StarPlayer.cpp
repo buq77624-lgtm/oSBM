@@ -34,6 +34,7 @@
 #include "StarAiDatabase.hpp"
 #include "StarStatistics.hpp"
 #include "StarInspectionTool.hpp"
+#include "StarInteractiveEntity.hpp"
 #include "StarUtilityLuaBindings.hpp"
 #include "StarCelestialLuaBindings.hpp"
 #include "StarNetworkedAnimatorLuaBindings.hpp"
@@ -1535,6 +1536,21 @@ void Player::refreshEquipment() {
   refreshItems();
 }
 
+void Player::refreshEquipmentWhilePaused() {
+  if (!inWorld() || !isMaster())
+    return;
+
+  m_inventory->cleanup();
+  refreshEquipment();
+  m_tools->suppressItems(!canUseTool());
+  m_tools->setupHumanoidHandItems(*humanoid(), position(), aimPosition());
+  refreshHumanoid();
+  m_statusController->setPersistentEffects("armor", m_armor->statusEffects());
+  m_statusController->setPersistentEffects("tools", m_tools->statusEffects());
+  if (!m_techController->techOverridden())
+    m_techController->setLoadedTech(m_techs->equippedTechs().values());
+}
+
 PlayerBlueprintsPtr Player::blueprints() const {
   return m_blueprints;
 }
@@ -1612,6 +1628,66 @@ InteractiveEntityPtr Player::bestInteractionEntity(bool includeNearby) {
   if (!inWorld())
     return {};
 
+#ifdef STAR_PLATFORM_MOBILE
+  auto isReachable = [&](InteractiveEntityPtr const& entity) {
+    return entity && entity->isInteractive()
+        && (isAdmin() || world()->canReachEntity(position(), interactRadius(), entity->entityId()));
+  };
+
+  // On mobile/touchpad controls, only honor cursor selection when the cursor is
+  // actually pointing directly at or right next to a reachable target. A stale
+  // cursor left elsewhere on screen should not hijack the chest next to the player.
+  InteractiveEntityPtr cursorTarget;
+  float bestCursorScore = std::numeric_limits<float>::max();
+  for (auto const& candidate : world()->query<InteractiveEntity>(RectF::withCenter(m_aimPosition, Vec2F::filled(2.4f)))) {
+    if (!isReachable(candidate))
+      continue;
+    Vec2F entityPos = candidate->position();
+    Vec2F localAim = entityPos + world()->geometry().diff(m_aimPosition, entityPos);
+    RectF bounds = candidate->interactiveBoundBox().translated(entityPos);
+    bool directHit = bounds.padded(0.45f).contains(localAim);
+    Vec2F nearest = bounds.nearestCoordTo(localAim);
+    float dist = (nearest - localAim).magnitude();
+    if (directHit || dist <= 0.85f) {
+      float centerDist = (bounds.center() - localAim).magnitude();
+      float score = directHit ? centerDist * 0.25f : (dist + 1.0f);
+      if (score < bestCursorScore) {
+        bestCursorScore = score;
+        cursorTarget = candidate;
+      }
+    }
+  }
+  if (cursorTarget)
+    return cursorTarget;
+
+  if (includeNearby) {
+    Vec2F interactBias = m_walkIntoInteractBias;
+    if (facingDirection() == Direction::Left)
+      interactBias[0] *= -1;
+    Vec2F preferredPos = position() + interactBias;
+
+    InteractiveEntityPtr nearbyTarget;
+    float bestNearbyScore = std::numeric_limits<float>::max();
+    for (auto const& candidate : world()->query<InteractiveEntity>(RectF::withCenter(position(), Vec2F::filled(m_interactRadius * 2.0f + 2.0f)))) {
+      if (!isReachable(candidate))
+        continue;
+      Vec2F entityPos = candidate->position();
+      Vec2F localPreferred = entityPos + world()->geometry().diff(preferredPos, entityPos);
+      RectF bounds = candidate->interactiveBoundBox().translated(entityPos);
+      Vec2F nearest = bounds.nearestCoordTo(localPreferred);
+      float dist = (nearest - localPreferred).magnitude();
+      float centerTie = (bounds.center() - localPreferred).magnitude() * 0.05f;
+      if (dist + centerTie < bestNearbyScore) {
+        bestNearbyScore = dist + centerTie;
+        nearbyTarget = candidate;
+      }
+    }
+    if (nearbyTarget)
+      return nearbyTarget;
+  }
+
+  return {};
+#else
   InteractiveEntityPtr interactiveEntity;
   if (auto entity = world()->getInteractiveInRange(m_aimPosition, isAdmin() ? m_aimPosition : position(), m_interactRadius)) {
     interactiveEntity = entity;
@@ -1628,6 +1704,7 @@ InteractiveEntityPtr Player::bestInteractionEntity(bool includeNearby) {
   if (interactiveEntity && (isAdmin() || world()->canReachEntity(position(), interactRadius(), interactiveEntity->entityId())))
     return interactiveEntity;
   return {};
+#endif
 }
 
 void Player::interactWithEntity(InteractiveEntityPtr entity) {

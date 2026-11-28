@@ -220,6 +220,19 @@ private:
   unsigned m_maxFrameSkipSetting = 5;
   float m_updateTrackWindowSetting = 1.0f;
   bool m_assetsBootstrapReady = false;
+  bool m_mobilePaused = false;
+#ifdef STAR_PLATFORM_MOBILE
+  EntityId m_autoAimLockedEntity = NullEntityId;
+  EntityId m_manualLockTarget = NullEntityId;
+  EntityId m_manualInteractTarget = NullEntityId;
+  int64_t m_autoAimLosGraceUntilMs = 0;
+  Vec2F m_lastLockWorldPos{};
+  float m_lastMobileHealth = -1.0f;
+  bool m_mobileBarLocInitialized = false;
+  SelectedActionBarLocation m_lastMobileSelectedBarLoc{};
+  bool m_wasHoldingMiningTool = false;
+  bool m_prevMobileAutoAimOn = false;
+#endif
 
   bool m_loggedUGCCheck;
 };

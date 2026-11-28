@@ -13,17 +13,23 @@ import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.hardware.Sensor;
 import android.hardware.SensorManager;
+import android.media.AudioAttributes;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Debug;
 import android.os.LocaleList;
 import android.os.Looper;
+import android.os.VibrationAttributes;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.util.Log;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.view.DisplayCutout;
+import android.view.HapticFeedbackConstants;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -1901,6 +1907,13 @@ public final class MainActivity extends SDLActivity {
             } catch (Throwable ignored) {
             }
             boolean needsRefresh = existingStamp == null || !existingStamp.equals(stamp);
+            if (!needsRefresh
+                && new File(targetRoot, "opensb").isDirectory()
+                && new File(targetRoot, "osbm").isDirectory()
+                && new File(targetRoot, "lang/zh_CN.lang").isFile()
+                && new File(targetRoot, "hobo.ttf").isFile()) {
+                return targetRoot.getAbsolutePath();
+            }
             if (needsRefresh) {
                 deleteRecursively(new File(targetRoot, "opensb"));
                 deleteRecursively(new File(targetRoot, "osbm"));
@@ -2155,6 +2168,54 @@ public final class MainActivity extends SDLActivity {
                     sTargetSaveRoot = null;
                 }
             }
+        }
+    }
+
+    public static void triggerHaptic(int durationMs, int amplitude) {
+        final MainActivity activity = sInstance;
+        if (activity == null) {
+            return;
+        }
+        try {
+            Vibrator vibrator = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                VibratorManager vm = (VibratorManager) activity.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                if (vm != null) {
+                    vibrator = vm.getDefaultVibrator();
+                }
+            } else {
+                vibrator = (Vibrator) activity.getSystemService(Context.VIBRATOR_SERVICE);
+            }
+            int ms = Math.max(8, Math.min(durationMs, 300));
+            int amp = Math.max(1, Math.min(amplitude, 255));
+            if (vibrator != null && vibrator.hasVibrator()) {
+                int effAmp = vibrator.hasAmplitudeControl() ? amp : VibrationEffect.DEFAULT_AMPLITUDE;
+                VibrationEffect effect = VibrationEffect.createOneShot(ms, effAmp);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    vibrator.vibrate(effect, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_HARDWARE_FEEDBACK));
+                } else {
+                    AudioAttributes audioAttrs = new AudioAttributes.Builder()
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                        .build();
+                    vibrator.vibrate(effect, audioAttrs);
+                }
+                return;
+            }
+            Window window = activity.getWindow();
+            if (window != null) {
+                final View decor = window.getDecorView();
+                if (decor != null) {
+                    activity.runOnUiThread(() -> {
+                        try {
+                            decor.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS,
+                                HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING);
+                        } catch (Throwable ignored) {
+                        }
+                    });
+                }
+            }
+        } catch (Throwable ignored) {
         }
     }
 }

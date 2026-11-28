@@ -1,10 +1,22 @@
 # Mobile controls
 
 The launcher defaults to **Controls/Overlay → Control layout → Revamped**.
-Choose **Legacy** to restore the original controls. Each layout has its own
-saved positions, sizes and bindings; switching layouts preserves both.
-Existing `touch.elements` settings belong to Legacy. The new layout is stored
-in `touch.revampedElements` and selected by `touch.layout`.
+Choose **Tablet** for the landscape tablet ergonomics layout, or **Legacy** to
+restore the original controls. Each layout has its own saved positions, sizes
+and bindings; switching layouts preserves all three. Existing `touch.elements`
+settings belong to Legacy, `touch.revampedElements` to Revamped, and
+`touch.tabletElements` to Tablet, selected by `touch.layout`.
+
+The **Tablet** layout and the **Apply Tablet Ergonomics Preset** button in
+**Controls/Overlay** target two-thumb tablet play:
+- Edge-anchored left/right thumb controls with capped button scaling on large screens.
+- **Drag button to aim** (`dragToAim`) on Primary (`aimLeftHand`) and Secondary
+  (`aimRightHand`), allowing relative cursor steering while holding attack/mine.
+- Accelerated right-side **Touchpad** aiming (`touchpadSensitivity`,
+  `touchpadAcceleration`, `touchpadRightZoneOnly`) with configurable direct-touch
+  anti-occlusion cursor offset (`touchCursorOffsetY`), high-contrast reticle
+  (`enhancedAimReticle`), floating joysticks (`floatingJoysticks`), and
+  outer-ring aim-stick firing (`aimStickAutoFireThreshold`, `directionalAimRadiusScale`).
 
 The revamped layout uses Ballefroide's original art from
 [issue #65](https://github.com/RohanBhattacharyya/oSBM/issues/65). Controls are

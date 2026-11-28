@@ -85,6 +85,12 @@ String actionName(MobileTouchAction const& action) {
       return launcherTextStatic("touchAction.aimMode", "Cycle touch aim mode");
     case MobileTouchActionKind::OverlayVisibilityCycle:
       return launcherTextStatic("touchAction.visibility", "Cycle controls visibility");
+    case MobileTouchActionKind::AutoAimToggle:
+      return launcherTextStatic("touchAction.autoAimToggle", "Toggle Auto-Aim");
+    case MobileTouchActionKind::PauseToggle:
+      return launcherTextStatic("touchAction.pauseToggle", "Pause Toggle");
+    case MobileTouchActionKind::ManipulatorWheel:
+      return launcherTextStatic("touchAction.mmWheel", "MM Wheel");
     case MobileTouchActionKind::ActionWheel:
       return launcherTextStatic("gamepadAction.actionWheel", "Action Wheel");
     case MobileTouchActionKind::InventoryWheel:
@@ -164,6 +170,24 @@ MobileTouchAction noneAction() {
   return action;
 }
 
+MobileTouchAction autoAimToggleAction() {
+  MobileTouchAction action;
+  action.kind = MobileTouchActionKind::AutoAimToggle;
+  return action;
+}
+
+MobileTouchAction pauseToggleAction() {
+  MobileTouchAction action;
+  action.kind = MobileTouchActionKind::PauseToggle;
+  return action;
+}
+
+MobileTouchAction manipulatorWheelAction() {
+  MobileTouchAction action;
+  action.kind = MobileTouchActionKind::ManipulatorWheel;
+  return action;
+}
+
 String pressModeName(MobileTouchPressMode mode) {
   switch (mode) {
     case MobileTouchPressMode::SinglePress:
@@ -210,11 +234,145 @@ PerformanceCounterMode perfCounterModeFromName(String const& name, PerformanceCo
   return def;
 }
 
-std::vector<MobileTouchElement> defaultTouchElements(bool revamped) {
-  if (revamped) {
+String touchLayoutName(MobileTouchLayout layout) {
+  switch (layout) {
+    case MobileTouchLayout::Legacy:
+      return "legacy";
+    case MobileTouchLayout::Tablet:
+      return "tablet";
+    default:
+      return "revamped";
+  }
+}
+
+MobileTouchLayout touchLayoutFromName(String const& name, MobileTouchLayout def) {
+  if (name.equals("legacy", String::CaseInsensitive))
+    return MobileTouchLayout::Legacy;
+  if (name.equals("tablet", String::CaseInsensitive))
+    return MobileTouchLayout::Tablet;
+  if (name.equals("revamped", String::CaseInsensitive))
+    return MobileTouchLayout::Revamped;
+  return def;
+}
+
+void applyTabletPresetConfig(MobileTouchConfig& config) {
+  config.revamped = true;
+  config.tabletMode = true;
+  config.enabled = true;
+  config.directTouchGestures = true;
+  config.directTouchGestureMode = DirectTouchGestureMode::Touchpad;
+  config.directTouchSingleAction = noneAction();
+  config.directTouchTwoFingerAction = noneAction();
+  config.touchpadSensitivity = 1.45f;
+  config.touchpadAcceleration = 1.2f;
+  config.touchpadRightZoneOnly = true;
+  config.touchCursorOffsetY = 68.0f;
+  config.enhancedAimReticle = true;
+  config.floatingJoysticks = true;
+  config.aimStickAutoFireThreshold = 0.82f;
+  config.directionalAimRadiusScale = 1.45f;
+  config.joystickAimCursorEnabled = true;
+  config.tapToInteract = true;
+  config.autoAimAssist = true;
+  config.autoAimRange = 16.0f;
+  config.autoTurnWithMovement = true;
+  config.autoAttackOnLock = true;
+  config.pauseOnInventory = false;
+  config.hideTopRightHud = true;
+}
+
+std::vector<MobileTouchElement> defaultTouchElements(MobileTouchLayout layout) {
+  if (layout == MobileTouchLayout::Tablet) {
+    std::vector<MobileTouchElement> elements;
+    auto button = [&](String id, String label, Vec2F position, float size, MobileTouchAction action,
+        String sprite, MobileTouchPressMode mode = MobileTouchPressMode::Hold, bool right = false, bool dragToAim = false) {
+      MobileTouchElement element;
+      element.id = std::move(id);
+      element.label = std::move(label);
+      element.position = position;
+      element.size = size;
+      element.action = std::move(action);
+      element.pressMode = mode;
+      element.sprite = std::move(sprite);
+      element.hideWhenWindowsOpen = right;
+      element.dragToAim = dragToAim;
+      elements.push_back(std::move(element));
+    };
+    auto single = MobileTouchPressMode::SinglePress;
+
+    // Compact utility buttons tucked cleanly beneath the top-left status bar
+    button("pause", launcherTextStatic("touchElement.revampedPause", "Pause"), {0.030f, 0.125f}, 0.56f, pauseToggleAction(), "pause", single);
+    MobileTouchAction visibility; visibility.kind = MobileTouchActionKind::OverlayVisibilityCycle;
+    button("hideUI", launcherTextStatic("touchElement.showHideControls", "Show / hide controls"), {0.078f, 0.125f}, 0.56f, visibility, "hideUI", single);
+    button("chat", launcherTextStatic("touchElement.revampedChat", "Chat"), {0.126f, 0.125f}, 0.56f, keyAction(Key::Return), "chat", single);
+
+    // Left thumb hotbar group swap and precision modifiers above the joystick
+    button("shift", launcherTextStatic("touchElement.walkPreciseMining", "Walk / precise mining"), {0.050f, 0.57f}, 0.78f, keyAction(Key::LShift), "shifttoggle", MobileTouchPressMode::Toggle);
+    button("freelook", launcherTextStatic("touchElement.lookAround", "Look around"), {0.125f, 0.58f}, 0.74f, keyAction(Key::LCtrl), "freelook", MobileTouchPressMode::Hold, false, true);
+    button("hotbarGroup", launcherTextStatic("touchElement.swapHotbars", "Swap hotbars"), {0.200f, 0.62f}, 0.70f, keyAction(Key::X), "cyclehotbar_1", single);
+
+    // Tablet 1-6 quick hotbar slider capsule (movable, resizable, horizontal or vertical)
+    MobileTouchElement hotbarSlider;
+    hotbarSlider.id = "hotbarSlider";
+    hotbarSlider.label = launcherTextStatic("touchElement.hotbarSlider", "Hotbar 1-6");
+    hotbarSlider.kind = MobileTouchElementKind::HotbarSlider;
+    hotbarSlider.position = {0.50f, 0.92f};
+    hotbarSlider.size = 1.0f;
+    hotbarSlider.vertical = false;
+    hotbarSlider.hideWhenWindowsOpen = true;
+    elements.push_back(std::move(hotbarSlider));
+
+    // Right thumb natural arc (primary/secondary support hold-and-drag aiming)
+    button("aimLeftHand", launcherTextStatic("touchElement.primary", "Primary"), {0.88f, 0.74f}, 1.15f, mouseAction(MouseButton::Left), "leftmouse", MobileTouchPressMode::Hold, true, true);
+    button("aimRightHand", launcherTextStatic("touchElement.secondary", "Secondary"), {0.78f, 0.82f}, 1.00f, mouseAction(MouseButton::Right), "rightmouse", MobileTouchPressMode::Hold, true, true);
+    button("jump", launcherTextStatic("touchElement.revampedJump", "Jump"), {0.92f, 0.57f}, 0.95f, keyAction(Key::Space), "jump", MobileTouchPressMode::Hold, true);
+    MobileTouchAction dash; dash.kind = MobileTouchActionKind::BodyTech;
+    button("tech", launcherTextStatic("touchElement.dashBodyTech", "Dash / body tech"), {0.81f, 0.63f}, 0.82f, dash, "bodytech", single, true);
+    button("headTech", launcherTextStatic("touchElement.headTech", "Head tech"), {0.84f, 0.47f}, 0.78f, keyAction(Key::F), "headtech", MobileTouchPressMode::Hold, true);
+    button("autoAim", launcherTextStatic("touchElement.autoAimShort", "AIM"), {0.76f, 0.50f}, 0.76f, autoAimToggleAction(), "buttonempty", single, true);
+    button("interact", launcherTextStatic("touchElement.interact", "E"), {0.94f, 0.43f}, 0.80f, keyAction(Key::E), "buttonempty", single, true);
+    button("astrolabe", launcherTextStatic("touchElement.astrolabe", "Wheel"), {0.945f, 0.24f}, 0.88f, actionWheelAction(), "buttonempty", MobileTouchPressMode::Hold, false);
+    button("mmWheel", launcherTextStatic("touchElement.mmWheel", "MM"), {0.945f, 0.14f}, 0.84f, manipulatorWheelAction(), "buttonempty", MobileTouchPressMode::Hold, true);
+
+    MobileTouchElement targetWheel;
+    targetWheel.id = "targetWheel";
+    targetWheel.label = launcherTextStatic("touchElement.targetWheel", "Target Lock");
+    targetWheel.kind = MobileTouchElementKind::TargetWheel;
+    targetWheel.position = {0.76f, 0.15f};
+    targetWheel.size = 1.0f;
+    targetWheel.vertical = false;
+    targetWheel.hideWhenWindowsOpen = true;
+    elements.push_back(std::move(targetWheel));
+
+    MobileTouchElement moveStick;
+    moveStick.id = "joystick";
+    moveStick.label = launcherTextStatic("touchElement.move", "Move");
+    moveStick.kind = MobileTouchElementKind::Joystick;
+    moveStick.position = {0.11f, 0.78f};
+    moveStick.size = 1.45f;
+    moveStick.sprite = "joystick_move";
+    elements.push_back(std::move(moveStick));
+
+    MobileTouchElement aimStick;
+    aimStick.id = "aimJoystick";
+    aimStick.label = launcherTextStatic("touchElement.aimJoystick", "Aim");
+    aimStick.kind = MobileTouchElementKind::AimJoystick;
+    aimStick.enabled = false;
+    aimStick.position = {0.72f, 0.68f};
+    aimStick.size = 1.35f;
+    aimStick.preciseAim = true;
+    aimStick.aimSensitivity = 1.1f;
+    aimStick.sprite = "joystick_mouse";
+    aimStick.hideWhenWindowsOpen = true;
+    elements.push_back(std::move(aimStick));
+
+    return elements;
+  }
+
+  if (layout == MobileTouchLayout::Revamped) {
     std::vector<MobileTouchElement> elements;
     auto button = [&](String id, String label, Vec2F position, MobileTouchAction action,
-        String sprite, MobileTouchPressMode mode = MobileTouchPressMode::Hold, bool right = false) {
+        String sprite, MobileTouchPressMode mode = MobileTouchPressMode::Hold, bool right = false, bool dragToAim = false) {
       MobileTouchElement element;
       element.id = std::move(id);
       element.label = std::move(label);
@@ -224,36 +382,51 @@ std::vector<MobileTouchElement> defaultTouchElements(bool revamped) {
       element.pressMode = mode;
       element.sprite = std::move(sprite);
       element.hideWhenWindowsOpen = right;
+      element.dragToAim = dragToAim;
       elements.push_back(std::move(element));
     };
     auto single = MobileTouchPressMode::SinglePress;
-    button("hotbarPrevious", "Previous slot", {0.09f, 0.49f}, wheelAction(true), "cyclehotbar_left", single);
-    button("hotbarNext", "Next slot", {0.16f, 0.47f}, wheelAction(false), "cyclehotbar_right", single);
-    button("leftHand", "Left hand", {0.24f, 0.53f}, mouseAction(MouseButton::Left), "leftmouse");
-    button("rightHand", "Right hand", {0.28f, 0.65f}, mouseAction(MouseButton::Right), "rightmouse");
-    button("shift", "Walk / precise mining", {0.28f, 0.77f}, keyAction(Key::LShift), "shifttoggle", MobileTouchPressMode::Toggle);
-    button("freelook", "Look around", {0.28f, 0.89f}, keyAction(Key::LCtrl), "freelook");
+    button("hotbarPrevious", launcherTextStatic("touchElement.previousSlot", "Previous slot"), {0.09f, 0.49f}, wheelAction(true), "cyclehotbar_left", single);
+    button("hotbarNext", launcherTextStatic("touchElement.nextSlot", "Next slot"), {0.16f, 0.47f}, wheelAction(false), "cyclehotbar_right", single);
+    button("leftHand", launcherTextStatic("touchElement.revampedLeftHand", "Left hand"), {0.24f, 0.53f}, mouseAction(MouseButton::Left), "leftmouse");
+    button("rightHand", launcherTextStatic("touchElement.revampedRightHand", "Right hand"), {0.28f, 0.65f}, mouseAction(MouseButton::Right), "rightmouse");
+    button("shift", launcherTextStatic("touchElement.walkPreciseMining", "Walk / precise mining"), {0.28f, 0.77f}, keyAction(Key::LShift), "shifttoggle", MobileTouchPressMode::Toggle);
+    button("freelook", launcherTextStatic("touchElement.lookAround", "Look around"), {0.28f, 0.89f}, keyAction(Key::LCtrl), "freelook", MobileTouchPressMode::Hold, false, true);
     MobileTouchAction aimMode; aimMode.kind = MobileTouchActionKind::TouchAimModeCycle;
-    button("aimMode", "Aim mode", {0.34f, 0.90f}, aimMode, "cyclestick_left", single);
-    button("hotbarGroup", "Swap hotbars", {0.40f, 0.90f}, keyAction(Key::X), "cyclehotbar_1", single);
+    button("aimMode", launcherTextStatic("touchElement.aimMode", "Aim mode"), {0.34f, 0.90f}, aimMode, "cyclestick_left", single);
+    button("hotbarGroup", launcherTextStatic("touchElement.swapHotbars", "Swap hotbars"), {0.40f, 0.90f}, keyAction(Key::X), "cyclehotbar_1", single);
     MobileTouchAction visibility; visibility.kind = MobileTouchActionKind::OverlayVisibilityCycle;
-    button("hideUI", "Show / hide controls", {0.035f, 0.73f}, visibility, "hideUI", single);
-    button("pause", "Pause", {0.035f, 0.84f}, keyAction(Key::Escape), "pause", single);
-    button("chat", "Chat", {0.035f, 0.94f}, keyAction(Key::Return), "chat", single);
-    button("aimHotbarPrevious", "Previous slot", {0.82f, 0.49f}, wheelAction(true), "cyclehotbar_left", single, true);
-    button("aimHotbarNext", "Next slot", {0.88f, 0.47f}, wheelAction(false), "cyclehotbar_right", single, true);
-    button("aimLeftHand", "Left hand", {0.76f, 0.55f}, mouseAction(MouseButton::Left), "leftmouse", MobileTouchPressMode::Hold, true);
-    button("aimRightHand", "Right hand", {0.74f, 0.67f}, mouseAction(MouseButton::Right), "rightmouse", MobileTouchPressMode::Hold, true);
-    button("jump", "Jump", {0.75f, 0.79f}, keyAction(Key::Space), "jump", MobileTouchPressMode::Hold, true);
+    button("hideUI", launcherTextStatic("touchElement.showHideControls", "Show / hide controls"), {0.035f, 0.73f}, visibility, "hideUI", single);
+    button("pause", launcherTextStatic("touchElement.revampedPause", "Pause"), {0.035f, 0.84f}, pauseToggleAction(), "pause", single);
+    button("chat", launcherTextStatic("touchElement.revampedChat", "Chat"), {0.035f, 0.94f}, keyAction(Key::Return), "chat", single);
+    button("aimHotbarPrevious", launcherTextStatic("touchElement.previousSlot", "Previous slot"), {0.82f, 0.49f}, wheelAction(true), "cyclehotbar_left", single, true);
+    button("aimHotbarNext", launcherTextStatic("touchElement.nextSlot", "Next slot"), {0.88f, 0.47f}, wheelAction(false), "cyclehotbar_right", single, true);
+    button("aimLeftHand", launcherTextStatic("touchElement.revampedLeftHand", "Left hand"), {0.76f, 0.55f}, mouseAction(MouseButton::Left), "leftmouse", MobileTouchPressMode::Hold, true);
+    button("aimRightHand", launcherTextStatic("touchElement.revampedRightHand", "Right hand"), {0.74f, 0.67f}, mouseAction(MouseButton::Right), "rightmouse", MobileTouchPressMode::Hold, true);
+    button("jump", launcherTextStatic("touchElement.revampedJump", "Jump"), {0.75f, 0.79f}, keyAction(Key::Space), "jump", MobileTouchPressMode::Hold, true);
     MobileTouchAction dash; dash.kind = MobileTouchActionKind::BodyTech;
-    button("tech", "Dash / body tech", {0.76f, 0.91f}, dash, "bodytech", single, true);
-    button("headTech", "Head tech", {0.95f, 0.54f}, keyAction(Key::F), "headtech", MobileTouchPressMode::Hold, true);
-    button("interact", "E", {0.96f, 0.68f}, keyAction(Key::E), "buttonempty", single, true);
+    button("tech", launcherTextStatic("touchElement.dashBodyTech", "Dash / body tech"), {0.76f, 0.91f}, dash, "bodytech", single, true);
+    button("headTech", launcherTextStatic("touchElement.headTech", "Head tech"), {0.95f, 0.54f}, keyAction(Key::F), "headtech", MobileTouchPressMode::Hold, true);
+    button("autoAim", launcherTextStatic("touchElement.autoAimShort", "AIM"), {0.85f, 0.38f}, autoAimToggleAction(), "buttonempty", single, true);
+    button("interact", launcherTextStatic("touchElement.interact", "E"), {0.96f, 0.68f}, keyAction(Key::E), "buttonempty", single, true);
+    button("astrolabe", launcherTextStatic("touchElement.astrolabe", "Wheel"), {0.945f, 0.24f}, actionWheelAction(), "buttonempty", MobileTouchPressMode::Hold, false);
+    button("mmWheel", launcherTextStatic("touchElement.mmWheel", "MM"), {0.945f, 0.14f}, manipulatorWheelAction(), "buttonempty", MobileTouchPressMode::Hold, true);
+    {
+      MobileTouchElement targetWheel;
+      targetWheel.id = "targetWheel";
+      targetWheel.label = launcherTextStatic("touchElement.targetWheel", "Target Lock");
+      targetWheel.kind = MobileTouchElementKind::TargetWheel;
+      targetWheel.position = {0.76f, 0.15f};
+      targetWheel.size = 1.0f;
+      targetWheel.vertical = false;
+      targetWheel.hideWhenWindowsOpen = true;
+      elements.push_back(std::move(targetWheel));
+    }
     // Buttons take priority over the sticks' generous acquisition areas.
     for (bool aim : {false, true}) {
       MobileTouchElement stick;
       stick.id = aim ? "aimJoystick" : "joystick";
-      stick.label = aim ? "Aim" : "Move";
+      stick.label = aim ? launcherTextStatic("touchElement.aimJoystick", "Aim") : launcherTextStatic("touchElement.move", "Move");
       stick.kind = aim ? MobileTouchElementKind::AimJoystick : MobileTouchElementKind::Joystick;
       stick.position = {aim ? 0.87f : 0.17f, 0.76f};
       stick.size = 1.7f;
@@ -280,6 +453,10 @@ std::vector<MobileTouchElement> defaultTouchElements(bool revamped) {
       keyAction(Key::W), keyAction(Key::S), keyAction(Key::A), keyAction(Key::D)},
     {"perfCounter", launcherTextStatic("touchElement.perfCounter", "Perf"), MobileTouchElementKind::PerformanceCounter, false, {0.02f, 0.98f}, 1.0f, noneAction(), {}, {}, {}, {}}
   };
+}
+
+std::vector<MobileTouchElement> defaultTouchElements(bool revamped) {
+  return defaultTouchElements(revamped ? MobileTouchLayout::Revamped : MobileTouchLayout::Legacy);
 }
 
 String touchElementSprite(MobileTouchElement const& element, bool held, unsigned aimMode, unsigned hotbarGroup) {
@@ -333,6 +510,10 @@ String elementKindName(MobileTouchElementKind kind) {
       return "aimJoystick";
     case MobileTouchElementKind::DPad:
       return "dpad";
+    case MobileTouchElementKind::HotbarSlider:
+      return "hotbarSlider";
+    case MobileTouchElementKind::TargetWheel:
+      return "targetWheel";
     case MobileTouchElementKind::PerformanceCounter:
       return "perfCounter";
     default:
@@ -347,6 +528,10 @@ MobileTouchElementKind elementKindFromName(String const& name) {
     return MobileTouchElementKind::AimJoystick;
   if (name.equals("dpad", String::CaseInsensitive))
     return MobileTouchElementKind::DPad;
+  if (name.equals("hotbarSlider", String::CaseInsensitive) || name.equals("slider", String::CaseInsensitive))
+    return MobileTouchElementKind::HotbarSlider;
+  if (name.equals("targetWheel", String::CaseInsensitive))
+    return MobileTouchElementKind::TargetWheel;
   if (name.equals("perfCounter", String::CaseInsensitive))
     return MobileTouchElementKind::PerformanceCounter;
   return MobileTouchElementKind::Button;
@@ -415,6 +600,12 @@ Json jsonFromTouchAction(MobileTouchAction const& action) {
     return JsonObject{{"type", "touchAimModeCycle"}};
   if (action.kind == MobileTouchActionKind::OverlayVisibilityCycle)
     return JsonObject{{"type", "overlayVisibilityCycle"}};
+  if (action.kind == MobileTouchActionKind::AutoAimToggle)
+    return JsonObject{{"type", "autoAimToggle"}};
+  if (action.kind == MobileTouchActionKind::PauseToggle)
+    return JsonObject{{"type", "pauseToggle"}};
+  if (action.kind == MobileTouchActionKind::ManipulatorWheel)
+    return JsonObject{{"type", "manipulatorWheel"}};
   if (action.kind == MobileTouchActionKind::None)
     return JsonObject{{"type", "none"}};
   return JsonObject{{"type", "key"}, {"key", KeyNames.getRight(action.key)}};
@@ -450,6 +641,12 @@ MobileTouchAction touchActionFromJson(Json const& json, MobileTouchAction def) {
     action.kind = type == "touchAimModeCycle" ? MobileTouchActionKind::TouchAimModeCycle : MobileTouchActionKind::OverlayVisibilityCycle;
     return action;
   }
+  if (type.equals("autoAimToggle", String::CaseInsensitive))
+    return autoAimToggleAction();
+  if (type.equals("pauseToggle", String::CaseInsensitive))
+    return pauseToggleAction();
+  if (type.equals("manipulatorWheel", String::CaseInsensitive))
+    return manipulatorWheelAction();
   if (type.equals("none", String::CaseInsensitive))
     return noneAction();
   auto keyName = json.getString("key", KeyNames.getRight(def.key));
@@ -460,6 +657,8 @@ Json jsonFromTouchElement(MobileTouchElement const& element) {
   JsonObject out{
     {"sprite", element.sprite},
     {"hideWhenWindowsOpen", element.hideWhenWindowsOpen},
+    {"dragToAim", element.dragToAim},
+    {"vertical", element.vertical},
     {"id", element.id},
     {"label", element.label},
     {"kind", elementKindName(element.kind)},
@@ -485,6 +684,8 @@ Json jsonFromTouchElement(MobileTouchElement const& element) {
 MobileTouchElement touchElementFromJson(Json const& json, MobileTouchElement def) {
   def.sprite = json.getString("sprite", def.sprite);
   def.hideWhenWindowsOpen = json.getBool("hideWhenWindowsOpen", def.hideWhenWindowsOpen);
+  def.dragToAim = json.getBool("dragToAim", def.dragToAim);
+  def.vertical = json.getBool("vertical", def.vertical);
   def.id = json.getString("id", def.id);
   def.label = json.getString("label", def.label);
   def.kind = elementKindFromName(json.getString("kind", elementKindName(def.kind)));
@@ -514,21 +715,58 @@ JsonArray jsonFromTouchElements(std::vector<MobileTouchElement> const& elements)
 }
 
 std::vector<MobileTouchElement> touchElementsFromConfig(Json const& config) {
-  bool revamped = config.queryString("touch.layout", "revamped") != "legacy";
-  auto elements = defaultTouchElements(revamped);
-  if (auto saved = config.optQueryArray(revamped ? "touch.revampedElements" : "touch.elements")) {
+  MobileTouchLayout layout = touchLayoutFromName(config.queryString("touch.layout", "revamped"));
+  auto elements = defaultTouchElements(layout);
+  char const* elementsKey = layout == MobileTouchLayout::Legacy ? "touch.elements"
+      : (layout == MobileTouchLayout::Tablet ? "touch.tabletElements" : "touch.revampedElements");
+  if (auto saved = config.optQueryArray(elementsKey)) {
+    bool hasHotbarSlider = false;
+    if (layout == MobileTouchLayout::Tablet) {
+      for (auto const& entry : *saved) {
+        if (entry.getString("id", "") == "hotbarSlider") {
+          hasHotbarSlider = true;
+          break;
+        }
+      }
+    }
+    auto nearPos = [](Vec2F a, Vec2F b) {
+      return std::abs(a[0] - b[0]) < 0.008f && std::abs(a[1] - b[1]) < 0.008f;
+    };
     for (auto const& savedElementJson : *saved) {
       String id = savedElementJson.getString("id", "");
+      if (layout == MobileTouchLayout::Tablet && !hasHotbarSlider && (id == "hotbarPrevious" || id == "hotbarNext"))
+        continue;
       bool merged = false;
       for (auto& element : elements) {
         if (element.id == id) {
+          Vec2F updatedDefaultPos = element.position;
+          float updatedDefaultSize = element.size;
           element = touchElementFromJson(savedElementJson, element);
+          if (id == "pause" && element.action.kind == MobileTouchActionKind::Key && element.action.key == Key::Escape)
+            element.action = pauseToggleAction();
+          if (id == "freelook" && savedElementJson.isType(Json::Type::Object) && !savedElementJson.contains("dragToAim"))
+            element.dragToAim = true;
+          if (layout == MobileTouchLayout::Tablet && !hasHotbarSlider) {
+            if ((id == "pause" && nearPos(element.position, {0.032f, 0.16f}))
+                || (id == "hideUI" && nearPos(element.position, {0.032f, 0.26f}))
+                || (id == "chat" && nearPos(element.position, {0.032f, 0.36f}))
+                || (id == "hotbarGroup" && nearPos(element.position, {0.195f, 0.45f}))
+                || (id == "shift" && nearPos(element.position, {0.055f, 0.57f}))
+                || (id == "freelook" && nearPos(element.position, {0.135f, 0.54f}))) {
+              element.position = updatedDefaultPos;
+              element.size = updatedDefaultSize;
+            }
+          }
           merged = true;
           break;
         }
       }
-      if (!merged && !id.empty())
-        elements.push_back(touchElementFromJson(savedElementJson, MobileTouchElement{}));
+      if (!merged && !id.empty()) {
+        auto element = touchElementFromJson(savedElementJson, MobileTouchElement{});
+        if (id == "freelook" && savedElementJson.isType(Json::Type::Object) && !savedElementJson.contains("dragToAim"))
+          element.dragToAim = true;
+        elements.push_back(std::move(element));
+      }
     }
   }
   return elements;
@@ -710,6 +948,7 @@ public:
       m_lastGyroFrameMs = 0;
       m_hasGyroInput = false;
     }
+    m_autoAimActive = config.autoAimAssist;
     m_config = config;
   }
 
@@ -723,18 +962,81 @@ public:
 
   void setHudVisibilityHandler(std::function<void(bool)> handler) { m_hudVisibilityHandler = std::move(handler); }
 
+  void setPauseToggleHandler(std::function<void()> handler) { m_pauseToggleHandler = std::move(handler); }
+
+  void setManipulatorWheelHandler(std::function<void(bool, bool, bool, Vec2F const&, Vec2F const&)> handler) {
+    m_manipulatorWheelHandler = std::move(handler);
+  }
+
+  void setHapticHandler(std::function<void(int, int)> handler) {
+    m_hapticHandler = std::move(handler);
+  }
+
+  bool autoAimRuntimeActive() const {
+    return m_autoAimActive;
+  }
+
+  void pulseHaptic(int durationMs, int baseAmp, int64_t minGapMs = 18) {
+    if (!m_config.hapticsEnabled || !m_hapticHandler)
+      return;
+    int64_t now = Time::monotonicMilliseconds();
+    if (now - m_lastHapticMs < minGapMs)
+      return;
+    m_lastHapticMs = now;
+    float mult = std::clamp(m_config.hapticStrength, 0.2f, 3.0f);
+    int scaledMs = std::clamp((int)std::round((float)durationMs * std::clamp(0.70f + 0.45f * mult, 0.55f, 2.1f)), 8, 260);
+    int scaledAmp = std::clamp((int)std::round((float)baseAmp * mult), 1, 255);
+    m_hapticHandler(scaledMs, scaledAmp);
+  }
+
+  void snapCursorToGamePos(Vec2F const& gameCanvasPos) {
+    Vec2F canvas = canvasSize();
+    Vec2F screenPos = toScreenSpace(gameCanvasPos);
+    screenPos[0] = std::clamp(screenPos[0], 16.0f, std::max(16.0f, canvas[0] - 16.0f));
+    screenPos[1] = std::clamp(screenPos[1], 16.0f, std::max(16.0f, canvas[1] - 16.0f));
+    int64_t now = Time::monotonicMilliseconds();
+    m_manualAimUntilMs = now + 1200;
+    m_cursorSnapHighlightUntilMs = now + 650;
+    if (m_primaryHeld && m_config.directTouchGestureMode == DirectTouchGestureMode::Touchpad)
+      m_primaryTouchPos = screenPos;
+    m_pendingSnapScreenPos = screenPos;
+    m_hasPendingSnapScreenPos = true;
+  }
+
   void setTextureLoader(std::function<uintptr_t(String const&)> loader) {
     m_textureLoader = std::move(loader);
   }
 
   void setHotbarGroup(unsigned group) { m_hotbarGroup = group; }
+  void setHotbarSlot(int slot) {
+    if (m_hotbarSliderElementId.empty())
+      m_hotbarSlot = (slot >= 0 && slot < 6) ? slot : -1;
+  }
   void setFacingLeft(bool left) { m_facingLeft = left; }
+  void setCombatState(MobileCombatState const& state) {
+    bool wasBg = m_combatState.buildPlaceBackground;
+    m_combatState = state;
+    if (!state.buildingItemEquipped) {
+      setMouseOwner("directBuildPaint", MouseButton::Left, false);
+      setMouseOwner("directBuildPaint", MouseButton::Right, false);
+    } else if (state.buildPlaceBackground != wasBg
+        && (m_mouseActionOwners.contains("directBuildPaint:MouseLeft") || m_mouseActionOwners.contains("directBuildPaint:MouseRight"))) {
+      setMouseOwner("directBuildPaint", MouseButton::Left, false);
+      setMouseOwner("directBuildPaint", MouseButton::Right, false);
+      setMouseOwner("directBuildPaint", state.buildPlaceBackground ? MouseButton::Right : MouseButton::Left, true);
+    }
+  }
+  void setHudHitTest(std::function<bool(Vec2F const&)> test) { m_hudHitTest = std::move(test); }
+  void setInteractTapHandler(std::function<bool(Vec2F const&)> handler) { m_interactTapHandler = std::move(handler); }
 
   void setInterfaceObstructed(bool obstructed) {
     if (obstructed != m_interfaceObstructed && m_config.revamped) {
       if (obstructed) {
         setKeyOwner("touchBodyTech", m_dashKey, false);
+        setMouseOwner("autoAttack", MouseButton::Left, false);
         m_dashActive = false;
+        m_hotbarSliderElementId.clear();
+        m_manualAimUntilMs = 0;
       }
       // A latched walk/precision key must not turn inventory taps into shift
       // clicks. Keep the visible toggle's preference and resume on closing.
@@ -843,6 +1145,14 @@ public:
   void cancelAll() {
     clearPulsedActions();
     m_macroEvents.clear();
+    setMouseOwner("directBuildPaint", MouseButton::Left, false);
+    setMouseOwner("directBuildPaint", MouseButton::Right, false);
+    if (m_manipulatorWheelActive) {
+      if (m_manipulatorWheelHandler)
+        m_manipulatorWheelHandler(false, false, true, {}, m_manipulatorWheelAnchor);
+      m_manipulatorWheelActive = false;
+      m_manipulatorWheelAnchor = {};
+    }
 
     for (auto const& pair : m_keyHoldCounts.pairs()) {
       if (pair.second > 0)
@@ -875,6 +1185,7 @@ public:
     m_aimJoystickFinger = 0;
     m_aimJoystickElementId.clear();
     m_aimVec = {};
+    m_lastAimFrameMs = 0;
 
     if (m_primaryMouseHeld)
       releaseDirectGestureAction(m_config.directTouchSingleAction, DirectTouchSingleOwner);
@@ -889,6 +1200,13 @@ public:
     m_secondaryHeld = false;
     m_secondaryMouseHeld = false;
     m_secondaryFinger = 0;
+    m_hotbarSliderElementId.clear();
+    m_manualAimUntilMs = 0;
+    m_autoAttackSuppressUntilMs = 0;
+    m_autoAttackMouseHeld = false;
+    m_smoothedLockScreenPos = {};
+    m_hasSmoothedLockPos = false;
+    m_chargeCycleStartMs = 0;
   }
 
   static String perfCounterText(PerformanceCounterMode mode, float fps) {
@@ -995,6 +1313,8 @@ public:
     for (auto const& element : m_elements) {
       if (!elementVisible(element))
         continue;
+      if (element.kind == MobileTouchElementKind::HotbarSlider || element.kind == MobileTouchElementKind::TargetWheel)
+        continue;
 
       if (m_config.revamped && m_textureLoader && !element.sprite.empty()
           && m_textureLoader(touchElementSprite(element)))
@@ -1004,11 +1324,13 @@ public:
       float drawRadius = elementRadius / radiusScale;
 
       if (element.kind == MobileTouchElementKind::Joystick) {
-        draw->AddCircle(ip(center), drawRadius, base, 48, thickness);
+        Vec2F stickBase = (m_config.floatingJoysticks && m_joystickActive && m_joystickElementId == element.id) ? m_joystickOrigin : center;
+        draw->AddCircle(ip(stickBase), drawRadius, base, 48, thickness);
         if (m_joystickActive && m_joystickElementId == element.id)
           draw->AddCircleFilled(ip(m_joystickCurrent), drawRadius * 0.45f, fill, 32);
       } else if (element.kind == MobileTouchElementKind::AimJoystick) {
-        draw->AddCircle(ip(center), drawRadius, base, 48, thickness);
+        Vec2F stickBase = (m_config.floatingJoysticks && m_aimJoystickActive && m_aimJoystickElementId == element.id) ? m_aimJoystickOrigin : center;
+        draw->AddCircle(ip(stickBase), drawRadius, base, 48, thickness);
         if (m_aimJoystickActive && m_aimJoystickElementId == element.id)
           draw->AddCircleFilled(ip(m_aimJoystickCurrent), drawRadius * 0.35f, fill, 32);
       } else if (element.kind == MobileTouchElementKind::DPad) {
@@ -1025,7 +1347,8 @@ public:
         labels.push_back({pos, text});
       } else {
         bool held = heldElement(element.id)
-            || (element.action.kind == MobileTouchActionKind::GyroToggle && m_gyroAvailable && m_config.gyroEnabled && m_gyroRuntimeEnabled);
+            || (element.action.kind == MobileTouchActionKind::GyroToggle && m_gyroAvailable && m_config.gyroEnabled && m_gyroRuntimeEnabled)
+            || (element.action.kind == MobileTouchActionKind::AutoAimToggle && m_autoAimActive);
         drawButton(draw, ip(center), drawRadius * 0.55f, held, element.label.utf8Ptr(), base, fill, thickness, labels);
       }
     }
@@ -1043,7 +1366,7 @@ public:
       };
       for (bool stickPass : {true, false}) {
         for (auto const& element : m_elements) {
-          if (!elementVisible(element) || element.sprite.empty())
+          if (!elementVisible(element) || element.sprite.empty() || element.kind == MobileTouchElementKind::TargetWheel)
             continue;
           Vec2F center = elementCenter(element);
           float r = radius * std::clamp(element.size, 0.45f, 2.4f);
@@ -1051,13 +1374,35 @@ public:
           if (stick != stickPass)
             continue;
           if (stick) {
-            sprite("osbm/controls/joystick_base.png", center, r);
+            Vec2F stickBase = center;
+            if (m_config.floatingJoysticks) {
+              if (element.kind == MobileTouchElementKind::Joystick && m_joystickActive && element.id == m_joystickElementId)
+                stickBase = m_joystickOrigin;
+              else if (element.kind == MobileTouchElementKind::AimJoystick && m_aimJoystickActive && element.id == m_aimJoystickElementId)
+                stickBase = m_aimJoystickOrigin;
+            }
+            sprite("osbm/controls/joystick_base.png", stickBase, r);
             if (element.kind == MobileTouchElementKind::Joystick && m_joystickActive && element.id == m_joystickElementId)
               center = m_joystickCurrent;
             if (element.kind == MobileTouchElementKind::AimJoystick && m_aimJoystickActive && element.id == m_aimJoystickElementId)
               center = m_aimJoystickCurrent;
           }
-          sprite(touchElementSprite(element, heldElement(element.id), m_touchAimMode, m_hotbarGroup), center, r * (stick ? 0.42f : 0.62f));
+          bool isAutoAimBtn = element.action.kind == MobileTouchActionKind::AutoAimToggle;
+          bool activeState = heldElement(element.id)
+              || (isAutoAimBtn && m_autoAimActive);
+          float halfSprite = r * (stick ? 0.42f : 0.62f);
+          sprite(touchElementSprite(element, activeState, m_touchAimMode, m_hotbarGroup), center, halfSprite);
+          if (isAutoAimBtn) {
+            ImVec2 bMin = ip(center - Vec2F::filled(halfSprite));
+            ImVec2 bMax = ip(center + Vec2F::filled(halfSprite));
+            if (m_autoAimActive) {
+              draw->AddRectFilled(bMin, bMax, IM_COL32(255, 198, 64, (int)(52.0f * op)), 4.0f);
+              draw->AddRect(bMin, bMax, IM_COL32(255, 214, 78, (int)(245.0f * op)), 4.0f, 0, std::max(2.2f, thickness / radiusScale));
+            } else {
+              draw->AddRectFilled(bMin, bMax, IM_COL32(12, 16, 22, (int)(95.0f * op)), 4.0f);
+              draw->AddRect(bMin, bMax, IM_COL32(130, 140, 152, (int)(175.0f * op)), 4.0f, 0, std::max(1.2f, thickness * 0.7f / radiusScale));
+            }
+          }
           if (element.sprite == "buttonempty") {
             auto pos = ip(center);
             auto size = ImGui::CalcTextSize(element.label.utf8Ptr());
@@ -1067,8 +1412,137 @@ public:
       }
     }
 
+    for (auto const& element : m_elements) {
+      if (!elementVisible(element) || element.kind != MobileTouchElementKind::HotbarSlider)
+        continue;
+      Vec2F rMin, rMax;
+      hotbarSliderRect(element, rMin, rMax);
+      ImVec2 p0 = ip(rMin);
+      ImVec2 p1 = ip(rMax);
+      float pillSpan = element.vertical ? std::max(1.0f, p1.x - p0.x) : std::max(1.0f, p1.y - p0.y);
+      float rounding = pillSpan * 0.36f;
+      draw->AddRectFilled(p0, p1, IM_COL32(14, 20, 30, (int)(200.0f * op)), rounding);
+      draw->AddRect(p0, p1, IM_COL32(226, 238, 250, (int)(210.0f * op)), rounding, 0, std::max(1.5f, thickness * 0.9f / radiusScale));
+      for (int slot = 0; slot < 6; ++slot) {
+        float t0 = (float)slot / 6.0f;
+        float t1 = (float)(slot + 1) / 6.0f;
+        ImVec2 s0 = element.vertical ? ImVec2(p0.x, p0.y + (p1.y - p0.y) * t0) : ImVec2(p0.x + (p1.x - p0.x) * t0, p0.y);
+        ImVec2 s1 = element.vertical ? ImVec2(p1.x, p0.y + (p1.y - p0.y) * t1) : ImVec2(p0.x + (p1.x - p0.x) * t1, p1.y);
+        if (slot > 0) {
+          if (element.vertical)
+            draw->AddLine(ImVec2(p0.x + 6.0f, s0.y), ImVec2(p1.x - 6.0f, s0.y), IM_COL32(190, 210, 230, (int)(90.0f * op)), 1.0f);
+          else
+            draw->AddLine(ImVec2(s0.x, p0.y + 6.0f), ImVec2(s0.x, p1.y - 6.0f), IM_COL32(190, 210, 230, (int)(90.0f * op)), 1.0f);
+        }
+        bool active = (m_hotbarSlot == slot);
+        if (active) {
+          float pad = 2.5f;
+          draw->AddRectFilled(ImVec2(s0.x + pad, s0.y + pad), ImVec2(s1.x - pad, s1.y - pad),
+              IM_COL32(52, 184, 232, (int)(155.0f * op)), rounding * 0.72f);
+          draw->AddRect(ImVec2(s0.x + pad, s0.y + pad), ImVec2(s1.x - pad, s1.y - pad),
+              IM_COL32(138, 246, 255, (int)(245.0f * op)), rounding * 0.72f, 0, std::max(1.8f, thickness / radiusScale));
+        }
+        String slotText = strf("{}", slot + 1);
+        ImVec2 textSize = ImGui::CalcTextSize(slotText.utf8Ptr());
+        labels.push_back({ImVec2((s0.x + s1.x - textSize.x) * 0.5f, (s0.y + s1.y - textSize.y) * 0.5f), std::move(slotText)});
+      }
+      if (m_hotbarSliderElementId == element.id && m_hotbarSlot >= 0 && m_hotbarSlot < 6) {
+        float tc = ((float)m_hotbarSlot + 0.5f) / 6.0f;
+        float bubHalfW = std::max(24.0f, ImGui::GetFontSize() * 1.1f);
+        float bubHalfH = std::max(14.0f, ImGui::GetFontSize() * 0.75f);
+        ImVec2 bc;
+        if (element.vertical) {
+          bool dockRight = element.position[0] > 0.5f;
+          bc = ImVec2(dockRight ? (p0.x - 16.0f - bubHalfW) : (p1.x + 16.0f + bubHalfW), p0.y + (p1.y - p0.y) * tc);
+        } else {
+          bc = ImVec2(p0.x + (p1.x - p0.x) * tc, p0.y - 14.0f - bubHalfH);
+        }
+        draw->AddRectFilled(ImVec2(bc.x - bubHalfW, bc.y - bubHalfH), ImVec2(bc.x + bubHalfW, bc.y + bubHalfH),
+            IM_COL32(16, 28, 42, (int)(238.0f * op)), 8.0f);
+        draw->AddRect(ImVec2(bc.x - bubHalfW, bc.y - bubHalfH), ImVec2(bc.x + bubHalfW, bc.y + bubHalfH),
+            IM_COL32(128, 244, 255, (int)(250.0f * op)), 8.0f, 0, std::max(1.8f, thickness / radiusScale));
+        String bubText = strf("[ {} ]", m_hotbarSlot + 1);
+        ImVec2 btSize = ImGui::CalcTextSize(bubText.utf8Ptr());
+        labels.push_back({ImVec2(bc.x - btSize.x * 0.5f, bc.y - btSize.y * 0.5f), std::move(bubText)});
+      }
+    }
+
     for (auto const& label : labels)
       drawLabelWithOutline(draw, label.pos, label.text.utf8Ptr(), labelColor, labelOutline);
+
+    // Enhanced high-contrast reticle (also shown briefly whenever cursor auto-snaps near player)
+    int64_t drawNowMs = Time::monotonicMilliseconds();
+    bool snapHighlight = drawNowMs < m_cursorSnapHighlightUntilMs;
+    if (m_gameplayActive && !m_interfaceObstructed && m_hasCursorInputPosition && (m_config.enhancedAimReticle || snapHighlight)) {
+      Vec2F cursorScreen = toScreenSpace(m_cursorInputPosition);
+      ImVec2 cp = ip(cursorScreen);
+      bool rightDown = m_mouseHoldCounts.value(MouseButton::Right, 0) > 0;
+      bool leftDown = m_mouseHoldCounts.value(MouseButton::Left, 0) > 0;
+      bool shiftDown = m_keyHoldCounts.value(Key::LShift, 0) > 0;
+
+      ImU32 reticleColor = snapHighlight ? IM_COL32(110, 246, 255, 250)
+          : (rightDown ? IM_COL32(255, 185, 64, 240)
+          : (shiftDown ? IM_COL32(80, 235, 255, 240)
+          : (leftDown ? IM_COL32(255, 240, 120, 245) : IM_COL32(255, 255, 255, 225))));
+      ImU32 darkOutline = IM_COL32(12, 14, 18, 210);
+
+      float uiScale = std::max(0.75f, (radius / 56.0f) / radiusScale);
+      float gap = 4.0f * uiScale;
+      float arm = 10.5f * uiScale;
+      float lineT = std::max(1.6f, 2.0f * uiScale);
+      float outT = lineT + 2.0f;
+
+      auto drawArm = [&](ImVec2 a, ImVec2 b) {
+        draw->AddLine(a, b, darkOutline, outT);
+        draw->AddLine(a, b, reticleColor, lineT);
+      };
+      drawArm(ImVec2(cp.x - arm, cp.y), ImVec2(cp.x - gap, cp.y));
+      drawArm(ImVec2(cp.x + gap, cp.y), ImVec2(cp.x + arm, cp.y));
+      drawArm(ImVec2(cp.x, cp.y - arm), ImVec2(cp.x, cp.y - gap));
+      drawArm(ImVec2(cp.x, cp.y + gap), ImVec2(cp.x, cp.y + arm));
+
+      if (snapHighlight) {
+        float t = std::clamp((float)(m_cursorSnapHighlightUntilMs - drawNowMs) / 650.0f, 0.0f, 1.0f);
+        float ringR = (gap + 9.0f * uiScale) + 12.0f * uiScale * t;
+        draw->AddCircle(cp, ringR, IM_COL32(110, 246, 255, (int)(235.0f * t)), 28, std::max(2.0f, 2.4f * uiScale));
+      } else if (leftDown || rightDown) {
+        draw->AddCircle(cp, gap + 4.5f * uiScale, reticleColor, 24, std::max(1.4f, 1.6f * uiScale));
+      } else if (shiftDown) {
+        draw->AddRect(ImVec2(cp.x - gap * 1.4f, cp.y - gap * 1.4f),
+                      ImVec2(cp.x + gap * 1.4f, cp.y + gap * 1.4f), reticleColor, 0.0f, 0, std::max(1.4f, 1.5f * uiScale));
+      }
+    }
+
+    if (m_gameplayActive && !m_interfaceObstructed && m_config.revamped && m_combatState.inWorld) {
+      float uiScale = std::max(0.75f, (radius / 56.0f) / radiusScale);
+      auto drawBrackets = [&](ImVec2 c, float boxHalf, float arm, ImU32 color) {
+        ImU32 dark = IM_COL32(10, 14, 20, (int)(205.0f * op));
+        float w = std::max(2.0f, 2.5f * uiScale);
+        auto corner = [&](ImVec2 p, ImVec2 dx, ImVec2 dy) {
+          draw->AddLine(ImVec2(p.x + dx.x, p.y + dx.y), p, dark, w + 2.0f);
+          draw->AddLine(p, ImVec2(p.x + dy.x, p.y + dy.y), dark, w + 2.0f);
+          draw->AddLine(ImVec2(p.x + dx.x, p.y + dx.y), p, color, w);
+          draw->AddLine(p, ImVec2(p.x + dy.x, p.y + dy.y), color, w);
+        };
+        corner(ImVec2(c.x - boxHalf, c.y - boxHalf), ImVec2(arm, 0), ImVec2(0, arm));
+        corner(ImVec2(c.x + boxHalf, c.y - boxHalf), ImVec2(-arm, 0), ImVec2(0, arm));
+        corner(ImVec2(c.x - boxHalf, c.y + boxHalf), ImVec2(arm, 0), ImVec2(0, -arm));
+        corner(ImVec2(c.x + boxHalf, c.y + boxHalf), ImVec2(-arm, 0), ImVec2(0, -arm));
+      };
+
+      if (m_config.tapToInteract && !m_combatState.buildingItemEquipped
+          && m_config.directTouchSingleAction.kind == MobileTouchActionKind::None
+          && m_config.directTouchGestureMode == DirectTouchGestureMode::Touchpad
+          && m_combatState.hasInteractTarget) {
+        Vec2F is = toScreenSpace(m_combatState.interactScreenPos);
+        drawBrackets(ip(is), 18.0f * uiScale, 8.0f * uiScale, IM_COL32(96, 238, 255, (int)(225.0f * op)));
+      }
+      if ((m_autoAimActive || m_combatState.manualTargetLocked)
+          && m_combatState.combatItemEquipped && !m_combatState.manualAimBlocked && m_combatState.hasLockTarget) {
+        Vec2F ts = toScreenSpace(m_combatState.targetScreenPos);
+        drawBrackets(ip(ts), 22.0f * uiScale, 10.0f * uiScale, IM_COL32(255, 96, 80, (int)(240.0f * op)));
+      }
+    }
   }
 
   bool overlayEnabled() const {
@@ -1089,7 +1563,10 @@ private:
   }
 
   void updateAimAttack() {
-    bool active = m_config.revamped && m_aimJoystickActive && m_aimVec.magnitudeSquared() > 0.0001f;
+    float mag = m_aimVec.magnitude();
+    float threshold = std::clamp(m_config.aimStickAutoFireThreshold, 0.0f, 1.0f);
+    bool active = m_config.revamped && m_aimJoystickActive && mag > 0.0001f
+        && threshold < 0.999f && mag >= threshold;
     setMouseOwner("touchAimLeft", MouseButton::Left, active && (m_touchAimMode == 0 || m_touchAimMode == 2));
     setMouseOwner("touchAimRight", MouseButton::Right, active && (m_touchAimMode == 1 || m_touchAimMode == 2));
   }
@@ -1103,7 +1580,8 @@ private:
     SuppressedTap,
     SecondaryHold,
     ActionButton,
-    DPad
+    DPad,
+    HotbarSlider
   };
 
   struct FingerState {
@@ -1115,11 +1593,52 @@ private:
     MobileTouchPressMode pressMode = MobileTouchPressMode::Hold;
     int64_t downTimeMs = 0;
     bool movedTooFarForTap = false;
-    // Touchpad mode (FingerRole::Aim only): the finger's raw position as of
-    // the last update, used to compute the next frame's swipe delta. Kept
-    // separate from currentPos, which trackTapMotion overwrites unconditionally.
+    // Touchpad mode (FingerRole::Aim) and dragToAim ActionButtons: raw finger
+    // anchor & timestamp as of the last update, used to compute swipe delta
+    // and speed-dependent acceleration.
     Vec2F touchpadAnchor;
+    int64_t lastMotionMs = 0;
+    bool dragAimEnabled = false;
+    bool dragAimEngaged = false;
+    int hotbarSlot = -1;
+    bool uiDragEngaged = false;
+    bool wheelMoved = false;
+    Vec2F wheelAnchor;
+    bool directBuildPaint = false;
   };
+
+  void hotbarSliderRect(MobileTouchElement const& element, Vec2F& outMin, Vec2F& outMax) const {
+    Vec2F center = elementCenter(element);
+    float radius = controlRadius();
+    float elemScale = std::clamp(element.size, 0.45f, 2.4f);
+    Vec2F canvas = canvasSize();
+    float maxLen = element.vertical ? canvas[1] * 0.36f : canvas[0] * 0.30f;
+    float halfLen = std::clamp(radius * elemScale * 2.55f, radius * 0.9f, std::max(radius * 0.9f, maxLen));
+    float halfThick = radius * elemScale * 0.42f;
+    if (element.vertical) {
+      outMin = {center[0] - halfThick, center[1] - halfLen};
+      outMax = {center[0] + halfThick, center[1] + halfLen};
+    } else {
+      outMin = {center[0] - halfLen, center[1] - halfThick};
+      outMax = {center[0] + halfLen, center[1] + halfThick};
+    }
+  }
+
+  static int hotbarSliderSlotAt(Vec2F const& pos, Vec2F const& rMin, Vec2F const& rMax, bool vertical) {
+    float span = std::max(1.0f, vertical ? (rMax[1] - rMin[1]) : (rMax[0] - rMin[0]));
+    float coord = vertical ? (pos[1] - rMin[1]) : (pos[0] - rMin[0]);
+    float t = std::clamp(coord / span, 0.0f, 0.9999f);
+    return std::clamp((int)std::floor(t * 6.0f), 0, 5);
+  }
+
+  void selectHotbarSlot(int slot, String const& elementId) {
+    static constexpr Key hotbarKeys[6] = {Key::One, Key::Two, Key::Three, Key::Four, Key::Five, Key::Six};
+    slot = std::clamp(slot, 0, 5);
+    if (m_hotbarSlot != slot)
+      pulseHaptic(20, 195, 18);
+    m_hotbarSlot = slot;
+    startPulsedAction(keyAction(hotbarKeys[slot]), strf("{}:slot{}", elementId, slot));
+  }
 
   static bool insideCircle(Vec2F const& p, Vec2F const& center, float radius) {
     return (p - center).magnitudeSquared() <= radius * radius;
@@ -1193,9 +1712,65 @@ private:
     };
     float shortSide = std::min(drawSize[0], drawSize[1]);
     float scale = shortSide / 720.0f;
+    if (m_config.tabletMode) {
+      float raw = 56.0f * radiusScale * m_config.size * scale;
+      if (m_displayScalePtr && *m_displayScalePtr > 0.0f) {
+        float cap = 48.0f * (*m_displayScalePtr) * m_config.size;
+        float floorVal = shortSide * 0.048f * m_config.size;
+        return std::clamp(raw, std::min(floorVal, cap), cap);
+      }
+      return 56.0f * radiusScale * m_config.size * std::min(scale, 1.35f);
+    }
     // The sprite layout scales down with a smaller viewport too; the legacy
     // layout retains its original minimum size.
     return 56.0f * radiusScale * m_config.size * (m_config.revamped ? scale : std::max(1.0f, scale));
+  }
+
+  float touchCursorOffsetPixels() const {
+    if (m_config.touchCursorOffsetY <= 0.0f)
+      return 0.0f;
+    float dpScale = (m_displayScalePtr && *m_displayScalePtr > 0.0f)
+        ? *m_displayScalePtr
+        : std::max(1.0f, controlRadius() / 56.0f);
+    return std::clamp(m_config.touchCursorOffsetY, 0.0f, 140.0f) * dpScale;
+  }
+
+  Vec2F applyDirectTouchOffset(Vec2F const& rawPos) const {
+    float offset = touchCursorOffsetPixels();
+    Vec2F canvas = canvasSize();
+    return {
+      std::clamp(rawPos[0], 0.0f, canvas[0]),
+      std::clamp(rawPos[1] - offset, 0.0f, canvas[1])
+    };
+  }
+
+  Vec2F scaleTouchpadDelta(Vec2F const& rawDelta, int64_t dtMs) const {
+    float sens = std::clamp(m_config.touchpadSensitivity, 0.25f, 4.0f);
+    float accel = m_combatState.buildingItemEquipped ? 0.0f : std::clamp(m_config.touchpadAcceleration, 0.0f, 3.0f);
+    if (accel <= 0.001f)
+      return rawDelta * sens;
+    float dtSec = std::clamp((float)std::max<int64_t>(dtMs, 4) / 1000.0f, 0.004f, 0.1f);
+    float refPx = std::max(24.0f, controlRadius());
+    float speed = (rawDelta.magnitude() / refPx) / dtSec;
+    float t = std::clamp((speed - 1.5f) / 10.5f, 0.0f, 1.0f);
+    float lowDamp = 1.0f + (0.65f - 1.0f) * std::min(1.0f, accel);
+    float gain = lowDamp + (1.0f + accel - lowDamp) * (t * t);
+    return rawDelta * (sens * gain);
+  }
+
+  void moveRelativeCursor(Vec2F const& rawDelta, int64_t dtMs) {
+    Vec2F delta = scaleTouchpadDelta(rawDelta, dtMs);
+    if (m_combatState.buildingItemEquipped)
+      delta *= 0.75f;
+    Vec2F canvas = canvasSize();
+    Vec2F cursorPos = m_hasCursorInputPosition ? toScreenSpace(m_cursorInputPosition) : canvas * 0.5f;
+    cursorPos = {
+      std::clamp(cursorPos[0] + delta[0], 0.0f, canvas[0]),
+      std::clamp(cursorPos[1] + delta[1], 0.0f, canvas[1])
+    };
+    if (m_primaryHeld && m_config.directTouchGestureMode == DirectTouchGestureMode::Touchpad)
+      m_primaryTouchPos = cursorPos;
+    emitMouseMove(cursorPos);
   }
 
   float tapMovementThreshold() const {
@@ -1290,10 +1865,31 @@ private:
     bool claimedControl = false;
     for (unsigned pass = 0; m_gameplayActive && pass < (m_config.revamped ? 2u : 1u) && !claimedControl; ++pass) {
       for (auto const& element : m_elements) {
-        if (m_config.revamped && ((element.kind == MobileTouchElementKind::Button) != (pass == 0)))
+        if (m_config.revamped && ((element.kind == MobileTouchElementKind::Button || element.kind == MobileTouchElementKind::HotbarSlider) != (pass == 0)))
           continue;
         if (!elementVisible(element))
           continue;
+        if (element.kind == MobileTouchElementKind::PerformanceCounter
+            || element.kind == MobileTouchElementKind::TargetWheel)
+          continue;
+
+        if (element.kind == MobileTouchElementKind::HotbarSlider) {
+          Vec2F rMin, rMax;
+          hotbarSliderRect(element, rMin, rMax);
+          float pad = 8.0f;
+          if (pos[0] >= rMin[0] - pad && pos[0] <= rMax[0] + pad
+              && pos[1] >= rMin[1] - pad && pos[1] <= rMax[1] + pad) {
+            int slot = hotbarSliderSlotAt(pos, rMin, rMax, element.vertical);
+            state.role = FingerRole::HotbarSlider;
+            state.elementId = element.id;
+            state.hotbarSlot = slot;
+            m_hotbarSliderElementId = element.id;
+            selectHotbarSlot(slot, element.id);
+            claimedControl = true;
+            break;
+          }
+          continue;
+        }
 
         Vec2F center = elementCenter(element);
         float elementRadius = radius * std::clamp(element.size, 0.45f, 2.4f);
@@ -1306,6 +1902,18 @@ private:
           state.elementId = element.id;
           state.action = element.action;
           state.pressMode = element.pressMode;
+          state.dragAimEnabled = element.dragToAim;
+          state.dragAimEngaged = false;
+          state.wheelMoved = false;
+          state.wheelAnchor = element.position;
+          state.touchpadAnchor = pos;
+          state.lastMotionMs = state.downTimeMs;
+          if (element.dragToAim && !m_hasCursorInputPosition) {
+            ensureAimTarget();
+            syncVirtualAimCursor(true, true);
+          }
+          if (element.action.kind != MobileTouchActionKind::OverlayVisibilityCycle)
+            m_fingers[finger] = state;
           pressActionButton(element);
           claimedControl = true;
           break;
@@ -1315,38 +1923,48 @@ private:
           updateDPadFinger(state, pos);
           claimedControl = true;
           break;
-        } else if (element.kind == MobileTouchElementKind::Joystick && insideCircle(pos, center, elementRadius * 1.25f) && !m_joystickActive) {
+        } else if (element.kind == MobileTouchElementKind::Joystick && insideCircle(pos, center, elementRadius * (m_config.floatingJoysticks ? 1.35f : 1.25f)) && !m_joystickActive) {
           state.role = FingerRole::Joystick;
           state.elementId = element.id;
           m_joystickActive = true;
           m_joystickFinger = finger;
           m_joystickElementId = element.id;
-          m_joystickOrigin = center;
+          m_joystickOrigin = m_config.floatingJoysticks ? pos : center;
           m_joystickCurrent = pos;
           m_moveVec = {};
           claimedControl = true;
           break;
-        } else if (element.kind == MobileTouchElementKind::AimJoystick && insideCircle(pos, center, elementRadius * 1.25f) && !m_aimJoystickActive) {
+        } else if (element.kind == MobileTouchElementKind::AimJoystick && insideCircle(pos, center, elementRadius * (m_config.floatingJoysticks ? 1.35f : 1.25f)) && !m_aimJoystickActive) {
           state.role = FingerRole::AimJoystick;
           state.elementId = element.id;
           m_aimJoystickActive = true;
           m_aimJoystickFinger = finger;
           m_aimJoystickElementId = element.id;
-          m_aimJoystickOrigin = center;
+          m_aimJoystickOrigin = m_config.floatingJoysticks ? pos : center;
           m_aimJoystickCurrent = pos;
+          m_lastAimFrameMs = state.downTimeMs;
           ensureAimTarget();
-          updateAimJoystickFinger(state, pos);
+          if (m_config.floatingJoysticks) {
+            m_aimVec = {};
+            updateAimAttack();
+          } else {
+            updateAimJoystickFinger(state, pos);
+          }
           claimedControl = true;
           break;
         }
       }
     }
 
+    bool uiHit = !m_gameplayActive || (m_interfaceObstructed && m_config.revamped);
+    if (!claimedControl && !uiHit && m_hudHitTest && m_gameplayActive && m_config.revamped)
+      uiHit = m_hudHitTest(toInputSpace(pos));
+
     if (claimedControl) {
       // already assigned above
-    } else if (!m_gameplayActive || (m_interfaceObstructed && m_config.revamped)) {
-      // Title/character menus always use absolute pointer input, independent
-      // of gameplay layout, gesture bindings and the overlay preference.
+    } else if (uiHit) {
+      // Title/character menus and tapped HUD panels/buttons use absolute pointer input,
+      // independent of gameplay layout, gesture bindings and the overlay preference.
       state.role = FingerRole::UiPointer;
       emitMouseMove(pos);
       setMouseOwner(strf("uiTouch{}", finger), MouseButton::Left, true);
@@ -1356,6 +1974,12 @@ private:
     } else if (m_joystickActive && insideCircle(pos, m_joystickOrigin, radius * 1.35f)) {
       // Prevent accidental aiming while thumb rides around the virtual joystick.
       // Quick taps in this region still become UI clicks on release.
+      state.role = FingerRole::SuppressedTap;
+    } else if (m_config.touchpadRightZoneOnly
+        && !(m_combatState.buildingItemEquipped && m_gameplayActive && !m_interfaceObstructed)
+        && !m_primaryHeld && pos[0] < canvasSize()[0] * 0.38f) {
+      // Right-zone isolation: quick taps on the left side still click HUD/hotbar,
+      // while accidental drags near the movement thumb never hijack aiming.
       state.role = FingerRole::SuppressedTap;
     } else if (m_primaryHeld && m_aimFinger != finger && !m_secondaryHeld) {
       state.role = FingerRole::SecondaryHold;
@@ -1382,27 +2006,41 @@ private:
       state.role = FingerRole::Aim;
       m_aimFinger = finger;
       m_primaryHeld = true;
-      m_primaryMouseHeld = true;
-      // Cursor tracking always happens regardless of what action is
-      // configured below: moving your finger while touching aims the
-      // reticle, independent of what fires on press.
-      if (m_config.directTouchGestureMode == DirectTouchGestureMode::Touchpad) {
-        // Touchpad mode: the cursor stays put on finger-down and only moves
-        // by the swipe delta from here (see updateFinger), instead of
-        // warping to the finger's position like touchscreen mode does.
-        Vec2F cursorPos = m_hasCursorInputPosition ? toScreenSpace(m_cursorInputPosition) : canvasSize() * 0.5f;
-        state.touchpadAnchor = pos;
-        m_primaryTouchPos = cursorPos;
-        emitMouseMove(cursorPos);
-      } else {
+      m_primaryFingerRawPos = pos;
+      state.lastMotionMs = state.downTimeMs;
+      if (m_combatState.buildingItemEquipped && m_gameplayActive && !m_interfaceObstructed) {
+        state.directBuildPaint = true;
+        m_primaryMouseHeld = false;
         m_primaryTouchPos = pos;
-        emitMouseMove(pos);
+        m_manualAimUntilMs = state.downTimeMs + 900;
+        pulseHaptic(18, 175, 25);
+        emitMouseMove(m_primaryTouchPos);
+        setMouseOwner("directBuildPaint",
+            m_combatState.buildPlaceBackground ? MouseButton::Right : MouseButton::Left, true);
+      } else {
+        m_primaryMouseHeld = true;
+        // Cursor tracking always happens regardless of what action is
+        // configured below: moving your finger while touching aims the
+        // reticle, independent of what fires on press.
+        if (m_config.directTouchGestureMode == DirectTouchGestureMode::Touchpad) {
+          // Touchpad mode: the cursor stays put on finger-down and only moves
+          // by the swipe delta from here (see updateFinger), instead of
+          // warping to the finger's position like touchscreen mode does.
+          Vec2F cursorPos = m_hasCursorInputPosition ? toScreenSpace(m_cursorInputPosition) : canvasSize() * 0.5f;
+          state.touchpadAnchor = pos;
+          m_primaryTouchPos = cursorPos;
+          emitMouseMove(cursorPos);
+        } else {
+          m_primaryTouchPos = applyDirectTouchOffset(pos);
+          emitMouseMove(m_primaryTouchPos);
+        }
+        pressDirectGestureAction(m_config.directTouchSingleAction, DirectTouchSingleOwner);
       }
-      pressDirectGestureAction(m_config.directTouchSingleAction, DirectTouchSingleOwner);
     }
 
-    m_fingers[finger] = state;
-    if (m_config.revamped && state.role == FingerRole::Joystick)
+    if (!(claimedControl && state.role == FingerRole::ActionButton && state.action.kind != MobileTouchActionKind::OverlayVisibilityCycle))
+      m_fingers[finger] = state;
+    if (m_config.revamped && !m_config.floatingJoysticks && state.role == FingerRole::Joystick)
       updateFinger(finger, pos);
   }
 
@@ -1415,7 +2053,21 @@ private:
     trackTapMotion(*ptr, pos);
 
     if (ptr->role == FingerRole::UiPointer) {
-      emitMouseMove(pos);
+      float dragThreshold = std::max(3.8f, controlRadius() * 0.045f);
+      if (!ptr->uiDragEngaged && (pos - ptr->startPos).magnitude() >= dragThreshold)
+        ptr->uiDragEngaged = true;
+      if (ptr->uiDragEngaged)
+        emitMouseMove(pos);
+    } else if (ptr->role == FingerRole::HotbarSlider) {
+      if (auto element = findElement(ptr->elementId)) {
+        Vec2F rMin, rMax;
+        hotbarSliderRect(*element, rMin, rMax);
+        int slot = hotbarSliderSlotAt(pos, rMin, rMax, element->vertical);
+        if (slot != ptr->hotbarSlot) {
+          ptr->hotbarSlot = slot;
+          selectHotbarSlot(slot, ptr->elementId);
+        }
+      }
     } else if (ptr->role == FingerRole::Joystick) {
       m_joystickCurrent = pos;
       float radius = controlRadius();
@@ -1435,18 +2087,68 @@ private:
         m_moveVec = delta / radius;
     } else if (ptr->role == FingerRole::AimJoystick) {
       updateAimJoystickFinger(*ptr, pos);
-    } else if (ptr->role == FingerRole::Aim) {
-      if (m_config.directTouchGestureMode == DirectTouchGestureMode::Touchpad) {
-        Vec2F delta = pos - ptr->touchpadAnchor;
-        ptr->touchpadAnchor = pos;
-        Vec2F canvas = canvasSize();
-        m_primaryTouchPos = Vec2F(
-          std::clamp(m_primaryTouchPos[0] + delta[0], 0.0f, canvas[0]),
-          std::clamp(m_primaryTouchPos[1] + delta[1], 0.0f, canvas[1]));
-      } else {
-        m_primaryTouchPos = pos;
+      if (m_aimVec.magnitudeSquared() > 0.0001f)
+        m_manualAimUntilMs = Time::monotonicMilliseconds() + 900;
+    } else if (ptr->role == FingerRole::ActionButton) {
+      if (isWheelAction(ptr->action)) {
+        Vec2F delta = pos - ptr->startPos;
+        float radius = std::clamp(controlRadius() * 1.15f, 44.0f, 88.0f);
+        Vec2F dir{delta[0] / radius, -delta[1] / radius};
+        if (delta.magnitude() >= 18.0f)
+          ptr->wheelMoved = true;
+        if (ptr->action.kind == MobileTouchActionKind::ManipulatorWheel) {
+          if (m_manipulatorWheelHandler)
+            m_manipulatorWheelHandler(false, false, false, dir, ptr->wheelAnchor);
+        } else {
+          emitEvent(ActionWheelEvent{false, false, false, dir, actionWheelTypeFor(ptr->action)});
+        }
+      } else if (ptr->dragAimEnabled) {
+        int64_t now = Time::monotonicMilliseconds();
+        bool isFreelook = ptr->elementId == "freelook"
+            || (ptr->action.kind == MobileTouchActionKind::Key && ptr->action.key == Key::LCtrl);
+        if (!ptr->dragAimEngaged) {
+          if ((pos - ptr->startPos).magnitude() >= controlRadius() * 0.12f) {
+            ptr->dragAimEngaged = true;
+            ptr->touchpadAnchor = pos;
+            ptr->lastMotionMs = now;
+            if (isFreelook)
+              m_manualAimUntilMs = now + 900;
+          }
+        } else {
+          Vec2F delta = pos - ptr->touchpadAnchor;
+          int64_t dtMs = now - ptr->lastMotionMs;
+          ptr->touchpadAnchor = pos;
+          ptr->lastMotionMs = now;
+          if (isFreelook) {
+            delta *= 1.75f;
+            m_manualAimUntilMs = now + 900;
+          } else if (delta.magnitudeSquared() > 4.0f) {
+            m_manualAimUntilMs = now + 900;
+          }
+          moveRelativeCursor(delta, dtMs);
+        }
       }
-      emitMouseMove(m_primaryTouchPos);
+    } else if (ptr->role == FingerRole::Aim) {
+      m_primaryFingerRawPos = pos;
+      if (ptr->directBuildPaint) {
+        m_primaryTouchPos = pos;
+        emitMouseMove(m_primaryTouchPos);
+        m_manualAimUntilMs = Time::monotonicMilliseconds() + 900;
+      } else if (m_config.directTouchGestureMode == DirectTouchGestureMode::Touchpad) {
+        int64_t now = Time::monotonicMilliseconds();
+        Vec2F delta = pos - ptr->touchpadAnchor;
+        int64_t dtMs = now - ptr->lastMotionMs;
+        ptr->touchpadAnchor = pos;
+        ptr->lastMotionMs = now;
+        if (delta.magnitudeSquared() > 4.0f)
+          m_manualAimUntilMs = now + 900;
+        moveRelativeCursor(delta, dtMs);
+      } else {
+        if ((pos - ptr->startPos).magnitudeSquared() > 9.0f)
+          m_manualAimUntilMs = Time::monotonicMilliseconds() + 900;
+        m_primaryTouchPos = applyDirectTouchOffset(pos);
+        emitMouseMove(m_primaryTouchPos);
+      }
     } else if (ptr->role == FingerRole::SecondaryHold && m_secondaryMouseHeld) {
       m_secondaryTouchPos = m_primaryHeld ? m_primaryTouchPos : pos;
       emitMouseMove(m_secondaryTouchPos);
@@ -1464,8 +2166,12 @@ private:
 
     switch (ptr->role) {
       case FingerRole::UiPointer:
-        emitMouseMove(pos);
+        emitMouseMove(ptr->uiDragEngaged ? pos : ptr->startPos);
         setMouseOwner(strf("uiTouch{}", finger), MouseButton::Left, false);
+        break;
+      case FingerRole::HotbarSlider:
+        if (m_hotbarSliderElementId == ptr->elementId)
+          m_hotbarSliderElementId.clear();
         break;
       case FingerRole::Joystick:
         if (!m_config.revamped && tap && m_moveVec.magnitudeSquared() <= m_config.deadzone * m_config.deadzone)
@@ -1480,10 +2186,18 @@ private:
         m_aimJoystickElementId.clear();
         m_aimJoystickFinger = 0;
         m_aimVec = {};
+        m_lastAimFrameMs = 0;
         updateAimAttack();
         break;
-      case FingerRole::Aim:
-        if (m_primaryMouseHeld) {
+      case FingerRole::Aim: {
+        bool doInteractTap = !ptr->directBuildPaint && tap && m_config.tapToInteract && m_interactTapHandler
+            && m_config.directTouchSingleAction.kind == MobileTouchActionKind::None
+            && !m_primaryPausedForSecondary && !m_interfaceObstructed;
+        if (ptr->directBuildPaint) {
+          setMouseOwner("directBuildPaint", MouseButton::Left, false);
+          setMouseOwner("directBuildPaint", MouseButton::Right, false);
+          m_primaryMouseHeld = false;
+        } else if (m_primaryMouseHeld) {
           // The cursor position was already kept in sync via emitMouseMove
           // during updateFinger, so releasing here reads that tracked
           // position rather than the raw release pos (in touchpad mode they
@@ -1494,10 +2208,26 @@ private:
         }
         m_primaryHeld = false;
         m_aimFinger = 0;
+        if (doInteractTap) {
+          Vec2F tapPos = m_config.directTouchGestureMode == DirectTouchGestureMode::Touchscreen
+              ? applyDirectTouchOffset(pos)
+              : pos;
+          if (m_interactTapHandler(toInputSpace(tapPos)))
+            emitMouseMove(tapPos);
+        }
         break;
+      }
       case FingerRole::SuppressedTap:
-        if (tap)
-          emitMouseClick(pos);
+        if (tap) {
+          if (m_config.tapToInteract && m_interactTapHandler
+              && m_config.directTouchSingleAction.kind == MobileTouchActionKind::None
+              && !m_interfaceObstructed) {
+            if (m_interactTapHandler(toInputSpace(pos)))
+              emitMouseMove(pos);
+          } else {
+            emitMouseClick(pos);
+          }
+        }
         break;
       case FingerRole::SecondaryHold:
         if (m_secondaryMouseHeld && m_secondaryFinger == finger) {
@@ -1521,7 +2251,7 @@ private:
         m_primaryPausedForSecondary = false;
         break;
       case FingerRole::ActionButton:
-        releaseActionButton(*ptr);
+        releaseActionButton(*ptr, pos, canceled);
         break;
       case FingerRole::DPad:
         clearDPad(ptr->elementId);
@@ -1539,6 +2269,8 @@ private:
   }
 
   void cancelDirectTouchGestures() {
+    setMouseOwner("directBuildPaint", MouseButton::Left, false);
+    setMouseOwner("directBuildPaint", MouseButton::Right, false);
     if (m_primaryMouseHeld) {
       releaseDirectGestureAction(m_config.directTouchSingleAction, DirectTouchSingleOwner);
       m_primaryMouseHeld = false;
@@ -1554,9 +2286,12 @@ private:
     m_secondaryHeld = false;
     m_secondaryFinger = 0;
 
-    for (auto& pair : m_fingers)
-      if (pair.second.role == FingerRole::Aim || pair.second.role == FingerRole::SecondaryHold || pair.second.role == FingerRole::SuppressedTap)
+    for (auto& pair : m_fingers) {
+      if (pair.second.role == FingerRole::Aim || pair.second.role == FingerRole::SecondaryHold || pair.second.role == FingerRole::SuppressedTap) {
         pair.second.role = FingerRole::None;
+        pair.second.directBuildPaint = false;
+      }
+    }
   }
 
   MobileTouchAction dpadAction(MobileTouchElement const& element, String const& direction) const {
@@ -1618,10 +2353,14 @@ private:
 
     m_aimJoystickCurrent = m_aimJoystickOrigin + delta;
     float normMag = delta.magnitude() / radius;
-    if (normMag < m_config.deadzone)
+    float dz = std::clamp(m_config.deadzone, 0.0f, 0.9f);
+    if (normMag < dz) {
       m_aimVec = {};
-    else
-      m_aimVec = delta / radius;
+    } else {
+      float scaled = (normMag - dz) / std::max(0.001f, 1.0f - dz);
+      float deltaMag = delta.magnitude();
+      m_aimVec = deltaMag > 0.0001f ? (delta / deltaMag) * std::clamp(scaled, 0.0f, 1.0f) : Vec2F{};
+    }
   }
 
   void clearDPad(String const& elementId) {
@@ -1656,13 +2395,26 @@ private:
     }
   }
 
+  bool hasActiveUiPointer() const {
+    for (auto const& pair : m_fingers.pairs()) {
+      if (pair.second.role == FingerRole::UiPointer)
+        return true;
+    }
+    return false;
+  }
+
   void emitActionEdges() {
+    if (m_hasPendingSnapScreenPos) {
+      m_hasPendingSnapScreenPos = false;
+      emitMouseMove(m_pendingSnapScreenPos);
+    }
     bool dash = m_dashActive;
     setKeyOwner("joystick:right", Key::D, !dash && m_moveVec[0] > 0.30f);
     setKeyOwner("joystick:left", Key::A, !dash && m_moveVec[0] < -0.30f);
     setKeyOwner("joystick:up", Key::W, m_moveVec[1] < -0.30f);
     setKeyOwner("joystick:down", Key::S, m_moveVec[1] > 0.30f);
     updateVirtualAimTarget();
+    applyAutoAimAndTurn();
     releaseExpiredPulsedActions();
     processMacroEvents();
     updateBodyTech();
@@ -1672,10 +2424,91 @@ private:
     if (m_primaryHeld && !m_primaryMouseHeld && !m_secondaryMouseHeld) {
       m_primaryMouseHeld = true;
       emitMouseMove(m_primaryTouchPos);
-      emitMouseDown(m_primaryTouchPos);
+      pressDirectGestureAction(m_config.directTouchSingleAction, DirectTouchSingleOwner);
     } else if (!m_primaryHeld && m_primaryMouseHeld) {
       m_primaryMouseHeld = false;
-      emitMouseUp(m_primaryTouchPos);
+      releaseDirectGestureAction(m_config.directTouchSingleAction, DirectTouchSingleOwner);
+    }
+  }
+
+  void applyAutoAimAndTurn() {
+    if (hasActiveUiPointer())
+      return;
+    int64_t now = Time::monotonicMilliseconds();
+    bool autoAimArmed = m_config.revamped && (m_autoAimActive || m_combatState.manualTargetLocked)
+        && m_gameplayActive && !m_interfaceObstructed && m_combatState.inWorld;
+    bool manualOverride = (now < m_manualAimUntilMs)
+        || (m_aimJoystickActive && m_aimVec.magnitudeSquared() > 0.0001f);
+
+    bool locked = autoAimArmed && m_combatState.combatItemEquipped
+        && !m_combatState.manualAimBlocked && m_combatState.hasLockTarget && !manualOverride;
+
+    Vec2F canvas = canvasSize();
+    if (locked) {
+      Vec2F targetScreen = toScreenSpace(m_combatState.targetScreenPos);
+      targetScreen[0] = std::clamp(targetScreen[0], 0.0f, canvas[0]);
+      targetScreen[1] = std::clamp(targetScreen[1], 0.0f, canvas[1]);
+      if (!m_hasSmoothedLockPos || (targetScreen - m_smoothedLockScreenPos).magnitudeSquared() > 14400.0f) {
+        m_smoothedLockScreenPos = targetScreen;
+        m_hasSmoothedLockPos = true;
+      } else {
+        m_smoothedLockScreenPos += (targetScreen - m_smoothedLockScreenPos) * 0.45f;
+      }
+      if (!m_hasCursorInputPosition || (m_smoothedLockScreenPos - toScreenSpace(m_cursorInputPosition)).magnitudeSquared() >= 2.25f) {
+        emitMouseMove(m_smoothedLockScreenPos);
+        if (m_primaryHeld && m_config.directTouchGestureMode == DirectTouchGestureMode::Touchpad)
+          m_primaryTouchPos = m_smoothedLockScreenPos;
+      }
+    } else {
+      m_hasSmoothedLockPos = false;
+    }
+
+    bool rightHeld = m_mouseHoldCounts.value(MouseButton::Right, 0) > 0;
+    bool manualLeftHeld = m_mouseHoldCounts.value(MouseButton::Left, 0) > (m_autoAttackMouseHeld ? 1u : 0u);
+    bool canAutoAttack = autoAimArmed && m_config.autoAttackOnLock
+        && m_combatState.combatItemEquipped && !m_combatState.manualAimBlocked
+        && m_combatState.hasLockTarget && m_combatState.targetInAutoAttackRange
+        && !m_primaryHeld && !m_secondaryHeld && !rightHeld && !manualLeftHeld
+        && now >= m_autoAttackSuppressUntilMs;
+
+    if (canAutoAttack && m_combatState.chargeWeaponEquipped) {
+      if (m_chargeCycleStartMs == 0)
+        m_chargeCycleStartMs = now;
+      bool wantHold = ((now - m_chargeCycleStartMs) % 680) < 520;
+      setMouseOwner("autoAttack", MouseButton::Left, wantHold);
+    } else {
+      m_chargeCycleStartMs = 0;
+      setMouseOwner("autoAttack", MouseButton::Left, canAutoAttack);
+    }
+
+    if (!locked && m_config.autoTurnWithMovement && m_config.revamped
+        && m_gameplayActive && !m_interfaceObstructed && m_combatState.inWorld
+        && !m_combatState.manualAimBlocked && !manualOverride) {
+      float moveX = (!m_dashActive && std::abs(m_moveVec[0]) > 0.28f)
+          ? m_moveVec[0]
+          : (m_keyHoldCounts.value(Key::D, 0) > 0 && m_keyHoldCounts.value(Key::A, 0) == 0 ? 1.0f
+              : (m_keyHoldCounts.value(Key::A, 0) > 0 && m_keyHoldCounts.value(Key::D, 0) == 0 ? -1.0f : 0.0f));
+      if (std::abs(moveX) > 0.28f) {
+        int wantDir = moveX > 0.0f ? 1 : -1;
+        Vec2F playerScreen = toScreenSpace(m_combatState.playerScreenPos);
+        Vec2F cursorScreen = m_hasCursorInputPosition ? toScreenSpace(m_cursorInputPosition) : playerScreen;
+        float dx = cursorScreen[0] - playerScreen[0];
+        if ((wantDir > 0 && dx < 18.0f) || (wantDir < 0 && dx > -18.0f)) {
+          float offsetDist = std::clamp(std::abs(dx), std::max(140.0f, controlRadius() * 2.4f), std::max(160.0f, canvas[0] * 0.35f));
+          float aimY = m_hasCursorInputPosition
+              ? std::clamp(cursorScreen[1], playerScreen[1] - controlRadius() * 1.8f, playerScreen[1] + controlRadius() * 1.4f)
+              : playerScreen[1];
+          Vec2F turnedScreen{
+            std::clamp(playerScreen[0] + wantDir * offsetDist, 0.0f, canvas[0]),
+            std::clamp(aimY, 0.0f, canvas[1])
+          };
+          if (!m_hasCursorInputPosition || (turnedScreen - toScreenSpace(m_cursorInputPosition)).magnitudeSquared() >= 4.0f) {
+            emitMouseMove(turnedScreen);
+            if (m_primaryHeld && m_config.directTouchGestureMode == DirectTouchGestureMode::Touchpad)
+              m_primaryTouchPos = turnedScreen;
+          }
+        }
+      }
     }
   }
 
@@ -1703,7 +2536,7 @@ private:
 
   float directionalAimRadius() const {
     Vec2F canvas = inputCanvasSize();
-    return std::max(1.0f, std::min(canvas[0], canvas[1]) * 0.32f);
+    return std::max(1.0f, std::min(canvas[0], canvas[1]) * 0.32f * std::clamp(m_config.directionalAimRadiusScale, 0.5f, 2.2f));
   }
 
   void emitDirectionalAim(Vec2F const& screenDirection, float deflection, bool cursorVisible) {
@@ -1774,14 +2607,24 @@ private:
       if (auto element = findElement(m_aimJoystickElementId))
         sensitivity = std::clamp(element->aimSensitivity, 0.25f, 4.0f);
       if (!aimJoystickPrecise()) {
+        m_lastAimFrameMs = 0;
         float deflection = std::clamp(m_aimVec.magnitude(), 0.0f, 1.0f);
         Vec2F direction = m_aimVec / std::max(0.0001f, m_aimVec.magnitude());
         emitDirectionalAim(direction, deflection, m_config.joystickAimCursorEnabled);
         return;
       } else {
-        float speed = controlRadius() * 0.22f * sensitivity * std::clamp(m_aimVec.magnitude(), 0.25f, 1.0f);
-        delta += m_aimVec * speed;
+        float dt = (m_lastAimFrameMs > 0 && now > m_lastAimFrameMs)
+            ? std::clamp((float)(now - m_lastAimFrameMs) / 1000.0f, 1.0f / 240.0f, 0.05f)
+            : (1.0f / 60.0f);
+        m_lastAimFrameMs = now;
+        float mag = std::clamp(m_aimVec.magnitude(), 0.0f, 1.0f);
+        Vec2F dir = m_aimVec / std::max(0.0001f, mag);
+        float curved = std::pow(mag, 2.1f);
+        float pixelsPerSec = controlRadius() * 14.0f * sensitivity;
+        delta += dir * (curved * pixelsPerSec * dt);
       }
+    } else {
+      m_lastAimFrameMs = 0;
     }
 
     delta += gyroAimDelta(now);
@@ -1811,8 +2654,19 @@ private:
     }
   }
 
+  static bool isWheelAction(MobileTouchAction const& action) {
+    return action.kind == MobileTouchActionKind::ActionWheel
+        || action.kind == MobileTouchActionKind::InventoryWheel
+        || action.kind == MobileTouchActionKind::ManipulatorWheel;
+  }
+
+  static ActionWheelType actionWheelTypeFor(MobileTouchAction const& action) {
+    return action.kind == MobileTouchActionKind::InventoryWheel ? ActionWheelType::Inventory : ActionWheelType::Actions;
+  }
+
   void pressActionButton(MobileTouchElement const& element) {
     m_heldElements.add(element.id);
+    pulseHaptic(26, 225, 18);
     if (element.action.kind == MobileTouchActionKind::BodyTech) {
       if (!m_dashActive) {
         // Suspend this stick's held direction so the tech sees two taps.
@@ -1854,6 +2708,30 @@ private:
       }
       return;
     }
+    if (element.action.kind == MobileTouchActionKind::AutoAimToggle) {
+      m_autoAimActive = !m_autoAimActive;
+      if (!m_autoAimActive)
+        setMouseOwner("autoAttack", MouseButton::Left, false);
+      return;
+    }
+    if (element.action.kind == MobileTouchActionKind::PauseToggle) {
+      if (m_pauseToggleHandler)
+        m_pauseToggleHandler();
+      else
+        startPulsedAction(keyAction(Key::Escape), element.id);
+      return;
+    }
+    if (element.action.kind == MobileTouchActionKind::ManipulatorWheel) {
+      m_manipulatorWheelActive = true;
+      m_manipulatorWheelAnchor = element.position;
+      if (m_manipulatorWheelHandler)
+        m_manipulatorWheelHandler(true, false, false, {}, element.position);
+      return;
+    }
+    if (isWheelAction(element.action)) {
+      emitEvent(ActionWheelEvent{true, false, false, {}, actionWheelTypeFor(element.action)});
+      return;
+    }
 
     if (element.pressMode == MobileTouchPressMode::Toggle) {
       if (m_toggledElements.contains(element.id)) {
@@ -1873,8 +2751,48 @@ private:
     }
   }
 
-  void releaseActionButton(FingerState const& state) {
+  void releaseActionButton(FingerState const& state, Vec2F const& pos, bool canceled) {
     m_heldElements.remove(state.elementId);
+    if (state.action.kind == MobileTouchActionKind::ManipulatorWheel) {
+      m_manipulatorWheelActive = false;
+      m_manipulatorWheelAnchor = {};
+      if (canceled) {
+        if (m_manipulatorWheelHandler)
+          m_manipulatorWheelHandler(false, false, true, {}, state.wheelAnchor);
+        return;
+      }
+      Vec2F delta = pos - state.startPos;
+      float radius = std::clamp(controlRadius() * 1.15f, 44.0f, 88.0f);
+      Vec2F dir{delta[0] / radius, -delta[1] / radius};
+      int64_t now = Time::monotonicMilliseconds();
+      if (state.wheelMoved || delta.magnitude() >= 18.0f) {
+        pulseHaptic(34, 245, 18);
+        if (m_manipulatorWheelHandler)
+          m_manipulatorWheelHandler(false, true, false, dir, state.wheelAnchor);
+      } else if (now - state.downTimeMs >= 380) {
+        if (m_manipulatorWheelHandler)
+          m_manipulatorWheelHandler(false, false, true, {}, state.wheelAnchor);
+      }
+      return;
+    }
+    if (isWheelAction(state.action)) {
+      ActionWheelType wheelType = actionWheelTypeFor(state.action);
+      if (canceled) {
+        emitEvent(ActionWheelEvent{false, false, true, {}, wheelType});
+        return;
+      }
+      Vec2F delta = pos - state.startPos;
+      float radius = std::clamp(controlRadius() * 1.15f, 44.0f, 88.0f);
+      Vec2F dir{delta[0] / radius, -delta[1] / radius};
+      int64_t now = Time::monotonicMilliseconds();
+      if (state.wheelMoved || delta.magnitude() >= 18.0f) {
+        pulseHaptic(34, 245, 18);
+        emitEvent(ActionWheelEvent{false, true, false, dir, wheelType});
+      } else if (now - state.downTimeMs >= 380) {
+        emitEvent(ActionWheelEvent{false, false, true, {}, wheelType});
+      }
+      return;
+    }
     if (state.pressMode == MobileTouchPressMode::Hold)
       setAction(state.action, state.elementId, false);
     else if (state.pressMode == MobileTouchPressMode::Repeat) {
@@ -1950,6 +2868,11 @@ private:
   }
 
   void setMouseOwner(String const& owner, MouseButton button, bool desired) {
+    if (owner == "autoAttack" && button == MouseButton::Left)
+      m_autoAttackMouseHeld = desired;
+    else if (desired && (button == MouseButton::Left || button == MouseButton::Right))
+      setMouseOwner("autoAttack", MouseButton::Left, false);
+
     String token = owner + ":" + MouseButtonNames.getRight(button);
 
     if (desired && !m_mouseActionOwners.contains(token)) {
@@ -1976,6 +2899,8 @@ private:
       } else {
         m_mouseHoldCounts.set(button, count - 1);
       }
+      if (owner != "autoAttack" && (button == MouseButton::Left || button == MouseButton::Right))
+        m_autoAttackSuppressUntilMs = Time::monotonicMilliseconds() + 320;
     }
   }
 
@@ -2201,6 +3126,9 @@ private:
   [[maybe_unused]] float* m_displayScalePtr = nullptr;
   SafeAreaInsets* m_safeAreaPtr = nullptr;
   std::function<void(bool)> m_hudVisibilityHandler;
+  std::function<void()> m_pauseToggleHandler;
+  std::function<void(bool, bool, bool, Vec2F const&, Vec2F const&)> m_manipulatorWheelHandler;
+  std::function<void(int, int)> m_hapticHandler;
   std::function<uintptr_t(String const&)> m_textureLoader;
   bool m_interfaceObstructed = false;
   bool m_facingLeft = false;
@@ -2267,7 +3195,9 @@ private:
   bool m_primaryHeld = false;
   bool m_primaryMouseHeld = false;
   Vec2F m_primaryTouchPos;
+  Vec2F m_primaryFingerRawPos;
   bool m_primaryPausedForSecondary = false;
+  int64_t m_lastAimFrameMs = 0;
 
   bool m_secondaryHeld = false;
   bool m_secondaryMouseHeld = false;
@@ -2276,6 +3206,25 @@ private:
   Vec2F m_lastPointerInput;
   Vec2F m_cursorInputPosition;
   bool m_hasCursorInputPosition = false;
+
+  int m_hotbarSlot = -1;
+  String m_hotbarSliderElementId;
+  MobileCombatState m_combatState;
+  std::function<bool(Vec2F const&)> m_hudHitTest;
+  std::function<bool(Vec2F const&)> m_interactTapHandler;
+  bool m_autoAimActive = true;
+  int64_t m_manualAimUntilMs = 0;
+  int64_t m_autoAttackSuppressUntilMs = 0;
+  bool m_autoAttackMouseHeld = false;
+  Vec2F m_smoothedLockScreenPos{};
+  bool m_hasSmoothedLockPos = false;
+  int64_t m_chargeCycleStartMs = 0;
+  bool m_manipulatorWheelActive = false;
+  Vec2F m_manipulatorWheelAnchor{};
+  int64_t m_lastHapticMs = 0;
+  Vec2F m_pendingSnapScreenPos{};
+  bool m_hasPendingSnapScreenPos = false;
+  int64_t m_cursorSnapHighlightUntilMs = 0;
 
 };
 
@@ -2836,9 +3785,17 @@ MobileTouchInputAdapter::~MobileTouchInputAdapter() = default;
 
 void MobileTouchInputAdapter::setConfig(MobileTouchConfig config) { m_impl->setConfig(std::move(config)); }
 void MobileTouchInputAdapter::setHudVisibilityHandler(std::function<void(bool)> handler) { m_impl->setHudVisibilityHandler(std::move(handler)); }
+void MobileTouchInputAdapter::setPauseToggleHandler(std::function<void()> handler) { m_impl->setPauseToggleHandler(std::move(handler)); }
+void MobileTouchInputAdapter::setManipulatorWheelHandler(std::function<void(bool, bool, bool, Vec2F const&, Vec2F const&)> handler) { m_impl->setManipulatorWheelHandler(std::move(handler)); }
+void MobileTouchInputAdapter::setHapticHandler(std::function<void(int, int)> handler) { m_impl->setHapticHandler(std::move(handler)); }
+void MobileTouchInputAdapter::snapCursorToGamePos(Vec2F const& gameCanvasPos) { m_impl->snapCursorToGamePos(gameCanvasPos); }
 void MobileTouchInputAdapter::setTextureLoader(std::function<uintptr_t(String const&)> loader) { m_impl->setTextureLoader(std::move(loader)); }
 void MobileTouchInputAdapter::setFacingLeft(bool left) { m_impl->setFacingLeft(left); }
 void MobileTouchInputAdapter::setHotbarGroup(unsigned group) { m_impl->setHotbarGroup(group); }
+void MobileTouchInputAdapter::setHotbarSlot(int slot) { m_impl->setHotbarSlot(slot); }
+void MobileTouchInputAdapter::setCombatState(MobileCombatState const& state) { m_impl->setCombatState(state); }
+void MobileTouchInputAdapter::setHudHitTest(std::function<bool(Vec2F const&)> test) { m_impl->setHudHitTest(std::move(test)); }
+void MobileTouchInputAdapter::setInteractTapHandler(std::function<bool(Vec2F const&)> handler) { m_impl->setInteractTapHandler(std::move(handler)); }
 void MobileTouchInputAdapter::setInterfaceObstructed(bool obstructed) { m_impl->setInterfaceObstructed(obstructed); }
 void MobileTouchInputAdapter::setGyroAvailable(bool available) { m_impl->setGyroAvailable(available); }
 void MobileTouchInputAdapter::setElements(std::vector<MobileTouchElement> elements) { m_impl->setElements(std::move(elements)); }
@@ -2846,6 +3803,7 @@ void MobileTouchInputAdapter::beginFrame() { m_impl->beginFrame(); }
 void MobileTouchInputAdapter::endFrame() { m_impl->endFrame(); }
 void MobileTouchInputAdapter::appendGeneratedEvents(List<InputEvent>& outEvents) { m_impl->appendGeneratedEvents(outEvents); }
 bool MobileTouchInputAdapter::gyroSensorRequested() const { return m_impl->gyroSensorRequested(); }
+bool MobileTouchInputAdapter::autoAimRuntimeActive() const { return m_impl->autoAimRuntimeActive(); }
 void MobileTouchInputAdapter::setGyroInput(std::array<float, 3> const& data, bool hasData, SDL_DisplayOrientation orientation) { m_impl->setGyroInput(data, hasData, orientation); }
 bool MobileTouchInputAdapter::processSdlEvent(SDL_Event const& event) { return m_impl->processSdlEvent(event); }
 void MobileTouchInputAdapter::cancelAll() { m_impl->cancelAll(); }

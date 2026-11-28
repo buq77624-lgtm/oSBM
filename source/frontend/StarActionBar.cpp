@@ -209,14 +209,14 @@ bool ActionBar::sendEvent(InputEvent const& event) {
 
 void ActionBar::update(float) {
   if (m_baseConfig.getBool("osbmResponsive", false)) {
-    float scale = mobileHotbarScale(context()->windowInterfaceSize()[0], m_fullLayoutWidth);
+    float scale = mobileHotbarScale(context()->windowInterfaceSize()[0], m_fullLayoutWidth, m_topRightBarHidden);
     if (std::abs(scale - m_layoutScale) > 0.001f)
       constructLayout(scale);
   }
-  // Keep the enlarged bundled HUD below the corner widgets on narrow screens.
-  // Other mods and bottom-bar layouts retain their original anchoring.
+  // Keep the enlarged bundled HUD clear of the top-left portrait (and top-right
+  // corner buttons if visible) without dropping into the center of the screen.
   if (m_config.getBool("osbmResponsive", false) && anchor() == PaneAnchor::CenterTop)
-    m_anchorOffset = mobileHotbarOffset(context()->windowInterfaceSize()[0], m_fullLayoutWidth);
+    m_anchorOffset = mobileHotbarOffset(context()->windowInterfaceSize()[0], m_fullLayoutWidth, m_topRightBarHidden);
   auto inventory = m_player->inventory();
   auto abl = inventory->selectedActionBarLocation();
   if (abl.is<CustomBarIndex>()) {

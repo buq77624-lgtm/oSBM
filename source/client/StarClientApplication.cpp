@@ -39,6 +39,17 @@
 #include "StarVoiceLuaBindings.hpp"
 #include "StarHttpTrustDialog.hpp"
 #include "StarMainInterfaceTypes.hpp"
+#ifdef STAR_PLATFORM_MOBILE
+#include "StarItem.hpp"
+#include "StarActiveItem.hpp"
+#include "StarMaterialItem.hpp"
+#include "StarObjectItem.hpp"
+#include "StarLiquidItem.hpp"
+#include "StarMonster.hpp"
+#include "StarInteractiveEntity.hpp"
+#include "StarDamageBarEntity.hpp"
+#include "StarCollisionBlock.hpp"
+#endif
 #ifdef STAR_SYSTEM_SWITCH
 #include "StarTextBoxWidget.hpp"
 #include "mobile/switch/StarSwitchPlatform.hpp"
@@ -49,6 +60,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #ifdef STAR_SYSTEM_SWITCH
 #include <malloc.h>
@@ -71,7 +83,21 @@ void setMobileStartupStatus(String const& status);
 #ifdef STAR_PLATFORM_MOBILE
 void setMobileGameplayActive(bool active);
 int takeMobileHudVisibilityRequest();
-void setMobileInterfaceState(bool obstructed, unsigned hotbarGroup, bool facingLeft);
+void setMobileInterfaceState(bool obstructed, unsigned hotbarGroup, int hotbarSlot, bool facingLeft);
+void setMobileCombatState(bool inWorld, Vec2F playerScreenPos, bool hasLockTarget, Vec2F targetScreenPos,
+    bool targetInAutoAttackRange, bool hasInteractTarget, Vec2F interactScreenPos,
+    bool manualAimBlocked, bool combatItemEquipped, bool chargeWeaponEquipped,
+    bool buildingItemEquipped, bool buildPlaceBackground, bool manualTargetLocked);
+void setMobileHudHitTestCallback(std::function<bool(Vec2F const&)> cb);
+void setMobileInteractTapCallback(std::function<bool(Vec2F const&)> cb);
+void setMobilePauseToggleCallback(std::function<void()> cb);
+void setMobileManipulatorWheelCallback(std::function<void(bool, bool, bool, Vec2F const&, Vec2F const&)> cb);
+bool mobileAutoAimEnabled();
+float mobileAutoAimRange();
+bool mobileHideTopRightHud();
+void getMobileTargetWheelPlacement(bool& enabled, Vec2F& normPos, float& size, bool& vertical);
+void triggerMobileHaptic(int durationMs, int amplitude);
+void requestMobileCursorSnap(Vec2F const& gameCanvasPos);
 #endif
 
 #if defined(STAR_PLATFORM_MOBILE) && !defined(STAR_SYSTEM_SWITCH)
@@ -313,6 +339,20 @@ void ClientApplication::stopSimThread() {
 void ClientApplication::shutdown() {
   // Clear HTTP trust request callback
   LuaBindings::clearHttpTrustRequestCallback();
+  m_mobilePaused = false;
+#ifdef STAR_PLATFORM_MOBILE
+  setMobileGameplayActive(false);
+  setMobileHudHitTestCallback({});
+  setMobileInteractTapCallback({});
+  setMobilePauseToggleCallback({});
+  setMobileManipulatorWheelCallback({});
+  m_autoAimLockedEntity = NullEntityId;
+  m_manualLockTarget = NullEntityId;
+  m_manualInteractTarget = NullEntityId;
+  m_autoAimLosGraceUntilMs = 0;
+  m_lastLockWorldPos = {};
+  m_lastMobileHealth = -1.0f;
+#endif
 
 #ifdef STAR_SYSTEM_SWITCH
   stopSimThread();
@@ -697,14 +737,21 @@ void ClientApplication::render() {
   renderer->setMainHDR(config->get("hdr").optBool().value(true));
   renderer->switchEffectConfig("interface");
 
-  if (auto interfaceScale = config->get("interfaceScale").optFloat().value(); interfaceScale != 0)
-    m_guiContext->setInterfaceScale(interfaceScale);
+  float shortSide = std::min<float>(m_guiContext->windowWidth(), m_guiContext->windowHeight());
+  float configuredScale = config->get("interfaceScale").optFloat().value(0.0f);
 #if STAR_SYSTEM_ANDROID || STAR_SYSTEM_IOS
-  else {
-    float shortSide = std::min(m_guiContext->windowWidth(), m_guiContext->windowHeight());
+  if (m_state == MainAppState::Title) {
+    float desired = configuredScale > 0.0f ? configuredScale : std::clamp(shortSide / 500.0f, 1.25f, 2.4f);
+    m_guiContext->setInterfaceScale(std::clamp(desired, 1.0f, std::max(1.25f, m_guiContext->windowHeight() / 485.0f)));
+  } else if (configuredScale > 0.0f) {
+    float maxSafeScale = std::max(1.5f, m_guiContext->windowHeight() / 320.0f);
+    m_guiContext->setInterfaceScale(std::clamp(configuredScale, 0.75f, maxSafeScale));
+  } else {
     m_guiContext->setInterfaceScale(std::clamp(shortSide / 500.0f, 1.35f, 2.4f));
   }
 #else
+  if (configuredScale > 0.0f)
+    m_guiContext->setInterfaceScale(configuredScale);
   else if (m_guiContext->windowWidth() >= m_crossoverRes[0] && m_guiContext->windowHeight() >= m_crossoverRes[1])
     m_guiContext->setInterfaceScale(m_maxInterfaceScale);
   else
@@ -1145,6 +1192,23 @@ void ClientApplication::changeState(MainAppState newState) {
 
     // Clear HTTP trust request callback
     LuaBindings::clearHttpTrustRequestCallback();
+    m_mobilePaused = false;
+#ifdef STAR_PLATFORM_MOBILE
+    setMobileHudHitTestCallback({});
+    setMobileInteractTapCallback({});
+    setMobilePauseToggleCallback({});
+    setMobileManipulatorWheelCallback({});
+    setMobileCombatState(false, {}, false, {}, false, false, {}, false, false, false, false, false, false);
+    m_autoAimLockedEntity = NullEntityId;
+    m_manualLockTarget = NullEntityId;
+    m_manualInteractTarget = NullEntityId;
+    m_autoAimLosGraceUntilMs = 0;
+    m_lastLockWorldPos = {};
+    m_lastMobileHealth = -1.0f;
+    m_mobileBarLocInitialized = false;
+    m_lastMobileSelectedBarLoc.reset();
+    m_wasHoldingMiningTool = false;
+#endif
 
     m_mainInterface.reset();
 
@@ -1370,6 +1434,100 @@ void ClientApplication::changeState(MainAppState newState) {
     m_mainInterface->displayDefaultPanes();
     m_universeClient->startLuaScripts();
 
+    m_mobilePaused = false;
+    m_mainInterface->setMobilePaused(false);
+    m_mainInterface->setMobilePauseResumeHandler([this]() {
+      m_mobilePaused = false;
+      if (m_mainInterface)
+        m_mainInterface->setMobilePaused(false);
+    });
+
+#ifdef STAR_PLATFORM_MOBILE
+    m_autoAimLockedEntity = NullEntityId;
+    m_manualLockTarget = NullEntityId;
+    m_manualInteractTarget = NullEntityId;
+    m_autoAimLosGraceUntilMs = 0;
+    m_lastLockWorldPos = {};
+    m_lastMobileHealth = -1.0f;
+    m_mobileBarLocInitialized = false;
+    m_lastMobileSelectedBarLoc.reset();
+    m_wasHoldingMiningTool = false;
+    setMobilePauseToggleCallback([this]() {
+      if (m_mainInterface && m_mainInterface->escapeDialogOpen()) {
+        m_mainInterface->paneManager()->dismissRegisteredPane(MainInterfacePanes::EscapeDialog);
+        m_mobilePaused = false;
+      } else {
+        m_mobilePaused = !m_mobilePaused;
+      }
+      if (m_mainInterface)
+        m_mainInterface->setMobilePaused(m_mobilePaused);
+      triggerMobileHaptic(28, 225);
+    });
+    setMobileManipulatorWheelCallback([this](bool open, bool confirm, bool cancel, Vec2F const& dir, Vec2F const& anchorNorm) {
+      if (m_mainInterface)
+        m_mainInterface->handleMmWheelEvent(open, confirm, cancel, dir, anchorNorm);
+    });
+    m_mainInterface->setMobileTargetSelectHandler([this](EntityId id, bool isHostile) {
+      triggerMobileHaptic(32, 240);
+      if (isHostile) {
+        m_manualLockTarget = (m_manualLockTarget == id) ? NullEntityId : id;
+      } else {
+        m_manualInteractTarget = (m_manualInteractTarget == id) ? NullEntityId : id;
+        if (m_player && m_universeClient) {
+          if (auto world = m_universeClient->worldClient()) {
+            if (auto entity = as<InteractiveEntity>(world->entity(id))) {
+              if (m_worldPainter) {
+                Vec2F centerPos = entity->position() + entity->interactiveBoundBox().center();
+                requestMobileCursorSnap(m_worldPainter->camera().worldToScreen(centerPos));
+              }
+              if (entity->isInteractive() && world->canReachEntity(m_player->position(), m_player->interactRadius(), id))
+                m_player->interactWithEntity(entity);
+            }
+          }
+        }
+      }
+    });
+    setMobileHudHitTestCallback([this](Vec2F const& pos) -> bool {
+      return m_mainInterface && m_mainInterface->pointHitsHud(pos);
+    });
+    setMobileInteractTapCallback([this](Vec2F const& pos) -> bool {
+      if (!m_player || !m_universeClient || !m_worldPainter || !m_mainInterface)
+        return false;
+      if (m_mainInterface->windowsOpen() || m_mainInterface->escapeDialogOpen() || m_mainInterface->pointHitsHud(pos))
+        return false;
+      auto world = m_universeClient->worldClient();
+      if (!world || !world->inWorld())
+        return false;
+      Vec2F worldPos = m_worldPainter->camera().screenToWorld(pos);
+      Vec2F handPos = m_player->position();
+      float interactRad = m_player->interactRadius();
+      InteractiveEntityPtr best;
+      float bestDist = std::numeric_limits<float>::max();
+      for (auto const& entity : world->query<InteractiveEntity>(RectF(worldPos - Vec2F::filled(2.5f), worldPos + Vec2F::filled(2.5f)))) {
+        if (!entity || !entity->isInteractive())
+          continue;
+        Vec2F entityPos = entity->position();
+        Vec2F localPos = world->geometry().diff(worldPos, entityPos);
+        RectF bounds = entity->interactiveBoundBox();
+        if (bounds.isNull())
+          bounds = RectF(-0.75f, -0.75f, 0.75f, 0.75f);
+        float dist = localPos.magnitude();
+        if (!bounds.padded(0.65f).contains(localPos) && dist > 1.25f)
+          continue;
+        if (!world->canReachEntity(handPos, interactRad, entity->entityId()))
+          continue;
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = entity;
+        }
+      }
+      if (!best)
+        return false;
+      m_player->interactWithEntity(best);
+      return true;
+    });
+#endif
+
     m_mainMixer->setWorldPainter(m_worldPainter);
 
     if (auto renderer = Application::renderer()) {
@@ -1498,8 +1656,13 @@ void ClientApplication::updateSplash(float dt) {
     }
   }
 
+#if STAR_SYSTEM_ANDROID || STAR_SYSTEM_IOS
+  if (!m_rootLoader.isRunning())
+    changeState(MainAppState::Title);
+#else
   if (!m_rootLoader.isRunning() && (m_cinematicOverlay->completable() || m_cinematicOverlay->completed()))
     changeState(MainAppState::Title);
+#endif
 }
 
 void ClientApplication::updateError(float) {
@@ -2111,6 +2274,9 @@ void ClientApplication::updateRunning(float dt) {
     if (checkDisconnection())
       return;
 
+    if (m_universeClient->paused() && m_player && m_player->inWorld())
+      m_player->refreshEquipmentWhilePaused();
+
     if (worldClient) {
       m_worldPainter->update(dt);
       auto& broadcastCallback = worldClient->broadcastCallback();
@@ -2194,9 +2360,410 @@ void ClientApplication::updateRunning(float dt) {
 #endif
 
 #ifdef STAR_PLATFORM_MOBILE
+    m_mainInterface->setHideTopRightMainBar(mobileHideTopRightHud());
+    bool twEnabled = true;
+    Vec2F twNormPos{0.76f, 0.15f};
+    float twSize = 1.0f;
+    bool twVertical = false;
+    getMobileTargetWheelPlacement(twEnabled, twNormPos, twSize, twVertical);
+    m_mainInterface->setMobileTargetWheelConfig(twEnabled, twNormPos, twSize, twVertical);
+
     if (int visibility = takeMobileHudVisibilityRequest())
       m_mainInterface->setHudVisible(visibility > 0);
-    setMobileInterfaceState(m_mainInterface->windowsOpen() || m_mainInterface->escapeDialogOpen(), m_player->inventory()->customBarGroup(), m_player->facingDirection() == Direction::Left);
+    int hotbarSlot = -1;
+    if (auto customIdx = m_player->inventory()->selectedActionBarLocation().ptr<CustomBarIndex>()) {
+      if (*customIdx < 6) {
+        hotbarSlot = (int)*customIdx;
+        m_mainInterface->setLastCustomBarIndex(*customIdx);
+      }
+    }
+    setMobileInterfaceState(m_mainInterface->windowsOpen() || m_mainInterface->escapeDialogOpen(),
+        m_player->inventory()->customBarGroup(), hotbarSlot, m_player->facingDirection() == Direction::Left);
+
+    Vec2F playerScreenPos{};
+    bool inWorld = false;
+    bool hasLockTarget = false;
+    Vec2F targetScreenPos{};
+    bool targetInAutoAttackRange = false;
+    bool hasInteractTarget = false;
+    Vec2F interactScreenPos{};
+    bool combatItemEquipped = false;
+    bool manualAimBlocked = false;
+    bool chargeWeaponEquipped = false;
+    bool buildingItemEquipped = false;
+    bool buildPlaceBackground = false;
+
+    auto isCombatWeapon = [](ItemPtr const& item) -> bool {
+      if (!item || !is<ActiveItem>(item))
+        return false;
+      auto const& tags = item->itemTags();
+      if (tags.contains("weapon"))
+        return true;
+      if (tags.contains("tool") || tags.contains("utility") || tags.contains("miningtool") || tags.contains("instrument"))
+        return false;
+      String cat = item->category().toLower();
+      if (cat.contains("tool") || cat.contains("grappling") || cat.contains("flashlight")
+          || cat.contains("instrument") || cat.contains("fishing") || cat.contains("relocator")
+          || cat.contains("bugnet") || cat.contains("shield") || cat.contains("mech"))
+        return false;
+      return true;
+    };
+    auto isMeleeWeapon = [](ItemPtr const& item) -> bool {
+      if (!item)
+        return false;
+      auto const& tags = item->itemTags();
+      if (tags.contains("melee") || tags.contains("broadsword") || tags.contains("shortsword")
+          || tags.contains("axe") || tags.contains("hammer") || tags.contains("spear")
+          || tags.contains("dagger") || tags.contains("fist") || tags.contains("whip"))
+        return true;
+      String cat = item->category().toLower();
+      return cat.contains("sword") || cat == "axe" || cat == "hammer" || cat == "spear"
+          || cat == "dagger" || cat.contains("fist") || cat == "whip";
+    };
+    auto isChargeWeapon = [](ItemPtr const& item) -> bool {
+      if (!item || !is<ActiveItem>(item))
+        return false;
+      auto const& tags = item->itemTags();
+      if (tags.contains("hammer") || tags.contains("greathammer") || tags.contains("bow")
+          || tags.contains("crossbow") || tags.contains("staff") || tags.contains("wand"))
+        return true;
+      String cat = item->category().toLower();
+      return cat.contains("hammer") || cat.contains("bow") || cat.contains("staff") || cat.contains("wand");
+    };
+
+    ItemPtr primaryItem = m_player->primaryHandItem();
+    ItemPtr altItem = m_player->altHandItem();
+    bool primaryWeapon = isCombatWeapon(primaryItem);
+    bool altWeapon = isCombatWeapon(altItem);
+    combatItemEquipped = primaryWeapon || altWeapon;
+    chargeWeaponEquipped = (primaryWeapon && isChargeWeapon(primaryItem)) || (altWeapon && isChargeWeapon(altItem));
+    bool tileOrLiquidEquipped = is<MaterialItem>(primaryItem) || is<LiquidItem>(primaryItem)
+        || (!primaryItem && (is<MaterialItem>(altItem) || is<LiquidItem>(altItem)));
+    buildingItemEquipped = tileOrLiquidEquipped || is<ObjectItem>(primaryItem)
+        || (!primaryItem && is<ObjectItem>(altItem));
+    m_mainInterface->setBuildingHudVisible(tileOrLiquidEquipped);
+    buildPlaceBackground = m_mainInterface->buildPlaceBackground();
+    // Mining tools, Matter Manipulator, placed blocks, or non-weapon held items suppress auto-aim/auto-turn,
+    // while holding a combat weapon in either hand (e.g. 1H sword + shield/flashlight) allows lock-on.
+    manualAimBlocked = !combatItemEquipped && (bool)(primaryItem || altItem);
+
+    auto world = m_universeClient->worldClient();
+    if (world && world->inWorld() && m_worldPainter) {
+      inWorld = true;
+      float curHealth = m_player->health();
+      if (m_lastMobileHealth > 0.0f && curHealth > 0.0f && (m_lastMobileHealth - curHealth) >= 1.5f)
+        triggerMobileHaptic(60, 255);
+      m_lastMobileHealth = curHealth > 0.0f ? curHealth : -1.0f;
+      auto const& camera = m_worldPainter->camera();
+      Vec2F playerPos = m_player->position();
+      playerScreenPos = camera.worldToScreen(playerPos);
+
+      // Auto-snap the cursor near the player whenever switching into a Matter
+      // Manipulator mode (BeamAxe / Wire / Paint / Scan) or equipping a mining
+      // tool so the cursor is never stranded off-screen when starting to dig.
+      auto selectedBarLoc = m_player->inventory()->selectedActionBarLocation();
+      auto isMiningToolItem = [](ItemPtr const& it) -> bool {
+        if (!it)
+          return false;
+        if (it->itemTags().contains("miningtool"))
+          return true;
+        String cat = it->category().toLower();
+        return cat.contains("mining") || cat.contains("pickaxe") || cat.contains("drill");
+      };
+      bool holdingEssentialTool = selectedBarLoc.is<EssentialItem>();
+      bool holdingMiningTool = holdingEssentialTool || isMiningToolItem(primaryItem) || isMiningToolItem(altItem);
+      if (m_mobileBarLocInitialized) {
+        bool switchedEssential = holdingEssentialTool && selectedBarLoc != m_lastMobileSelectedBarLoc;
+        bool newlyEquippedMiner = holdingMiningTool && !m_wasHoldingMiningTool;
+        if (switchedEssential || newlyEquippedMiner) {
+          float dirX = m_player->facingDirection() == Direction::Left ? -2.2f : 2.2f;
+          Vec2F snapScreenPos = camera.worldToScreen(playerPos + Vec2F(dirX, 0.2f));
+          requestMobileCursorSnap(snapScreenPos);
+        }
+      }
+      m_mobileBarLocInitialized = true;
+      m_lastMobileSelectedBarLoc = selectedBarLoc;
+      m_wasHoldingMiningTool = holdingMiningTool;
+
+      float maxRange = std::clamp(mobileAutoAimRange(), 6.0f, 32.0f);
+      int64_t nowMs = Time::monotonicMilliseconds();
+
+      auto hasAutoAimLos = [&](Vec2F const& pPos, Vec2F const& tPos) -> bool {
+        CollisionSet losSet{CollisionKind::Block};
+        return !world->lineTileCollision(pPos + Vec2F(0.0f, 0.55f), tPos + Vec2F(0.0f, 0.35f), losSet)
+            || !world->lineTileCollision(pPos + Vec2F(0.0f, 0.20f), tPos, losSet);
+      };
+      auto isValidHostile = [&](DamageBarEntityPtr const& entity) -> bool {
+        if (!entity || entity->entityId() == m_player->entityId())
+          return false;
+        if (entity->damageBar() != DamageBarType::Default && entity->damageBar() != DamageBarType::Special)
+          return false;
+        auto team = entity->getTeam().type;
+        if (team != TeamType::Enemy && team != TeamType::PVP)
+          return false;
+        return entity->health() > 0.0f && entity->maxHealth() > 0.0f;
+      };
+
+      DamageBarEntityPtr manualTargetEntity;
+      Vec2F manualTargetWorldPos;
+      float manualTargetDist = 0.0f;
+      if (m_manualLockTarget != NullEntityId) {
+        if (auto candidate = as<DamageBarEntity>(world->entity(m_manualLockTarget)); isValidHostile(candidate)) {
+          Vec2F diff = world->geometry().diff(candidate->position() + candidate->metaBoundBox().center(), playerPos);
+          float dist = diff.magnitude();
+          if (dist <= maxRange * 1.4f) {
+            manualTargetEntity = std::move(candidate);
+            manualTargetWorldPos = playerPos + diff;
+            manualTargetDist = dist;
+          }
+        }
+        if (!manualTargetEntity)
+          m_manualLockTarget = NullEntityId;
+      }
+
+      float interactWheelRange = std::max(m_player->interactRadius() + 4.0f, 8.0f);
+      InteractiveEntityPtr manualInteractEntity;
+      if (m_manualInteractTarget != NullEntityId) {
+        if (auto candidate = as<InteractiveEntity>(world->entity(m_manualInteractTarget));
+            candidate && candidate->isInteractive() && candidate->entityId() != m_player->entityId()) {
+          Vec2F centerPos = candidate->position() + candidate->interactiveBoundBox().center();
+          float dist = world->geometry().diff(centerPos, playerPos).magnitude();
+          if (dist <= interactWheelRange)
+            manualInteractEntity = std::move(candidate);
+        }
+        if (!manualInteractEntity)
+          m_manualInteractTarget = NullEntityId;
+      }
+
+      if (manualInteractEntity && world->canReachEntity(playerPos, m_player->interactRadius(), manualInteractEntity->entityId())) {
+        hasInteractTarget = true;
+        interactScreenPos = camera.worldToScreen(manualInteractEntity->position() + manualInteractEntity->interactiveBoundBox().center());
+      } else if (auto bestInteract = m_player->bestInteractionEntity(true)) {
+        hasInteractTarget = true;
+        interactScreenPos = camera.worldToScreen(bestInteract->position() + bestInteract->interactiveBoundBox().center());
+      }
+
+      bool autoAimOn = mobileAutoAimEnabled();
+      if (m_prevMobileAutoAimOn && !autoAimOn)
+        m_manualLockTarget = NullEntityId;
+      m_prevMobileAutoAimOn = autoAimOn;
+      bool needWheelScan = twEnabled && !m_mainInterface->windowsOpen() && !m_mainInterface->escapeDialogOpen();
+      bool needAutoAim = (autoAimOn || m_manualLockTarget != NullEntityId) && combatItemEquipped && !manualAimBlocked;
+
+      struct HostileEntry {
+        DamageBarEntityPtr entity;
+        Vec2F relTargetPos;
+        float dist;
+      };
+      List<HostileEntry> visibleHostiles;
+      if (needWheelScan || (needAutoAim && !manualTargetEntity)) {
+        RectF queryBox(playerPos - Vec2F::filled(maxRange), playerPos + Vec2F::filled(maxRange));
+        for (auto const& entity : world->query<DamageBarEntity>(queryBox)) {
+          if (!isValidHostile(entity))
+            continue;
+          Vec2F rawTargetPos = entity->position() + entity->metaBoundBox().center();
+          Vec2F diff = world->geometry().diff(rawTargetPos, playerPos);
+          float dist = diff.magnitude();
+          if (dist > maxRange)
+            continue;
+          Vec2F relTargetPos = playerPos + diff;
+          if (dist > 10.0f && world->lightLevel(relTargetPos) <= 0.03f)
+            continue;
+          if (!hasAutoAimLos(playerPos, relTargetPos))
+            continue;
+          visibleHostiles.append(HostileEntry{entity, relTargetPos, dist});
+        }
+        std::sort(visibleHostiles.begin(), visibleHostiles.end(), [](HostileEntry const& a, HostileEntry const& b) {
+          return a.dist < b.dist;
+        });
+      }
+
+      if (needAutoAim) {
+        float meleeRange = 5.5f;
+        bool useMeleeRange = (primaryWeapon && isMeleeWeapon(primaryItem) && !(altWeapon && !isMeleeWeapon(altItem)));
+        float autoFireRange = useMeleeRange ? meleeRange : maxRange;
+
+        DamageBarEntityPtr chosenTarget;
+        Vec2F chosenWorldPos;
+        float chosenDist = 0.0f;
+
+        if (manualTargetEntity) {
+          chosenTarget = manualTargetEntity;
+          chosenWorldPos = manualTargetWorldPos;
+          chosenDist = manualTargetDist;
+          m_autoAimLosGraceUntilMs = nowMs + 350;
+        } else {
+          DamageBarEntityPtr currentLocked;
+          Vec2F currentLockedPos;
+          float currentLockedDist = std::numeric_limits<float>::max();
+          if (m_autoAimLockedEntity != NullEntityId) {
+            if (auto ent = as<DamageBarEntity>(world->entity(m_autoAimLockedEntity)); isValidHostile(ent)) {
+              Vec2F diff = world->geometry().diff(ent->position() + ent->metaBoundBox().center(), playerPos);
+              float dist = diff.magnitude();
+              Vec2F relPos = playerPos + diff;
+              if (dist <= maxRange && (dist <= 10.0f || world->lightLevel(relPos) > 0.03f)) {
+                if (hasAutoAimLos(playerPos, relPos)) {
+                  currentLocked = ent;
+                  currentLockedPos = relPos;
+                  currentLockedDist = dist;
+                  m_autoAimLosGraceUntilMs = nowMs + 350;
+                } else if (nowMs <= m_autoAimLosGraceUntilMs) {
+                  currentLocked = ent;
+                  currentLockedPos = relPos;
+                  currentLockedDist = dist;
+                }
+              }
+            }
+          }
+
+          if (!visibleHostiles.empty()) {
+            auto const& bestVisible = visibleHostiles[0];
+            if (!currentLocked) {
+              chosenTarget = bestVisible.entity;
+              chosenWorldPos = bestVisible.relTargetPos;
+              chosenDist = bestVisible.dist;
+              m_autoAimLosGraceUntilMs = nowMs + 350;
+            } else if (bestVisible.entity->entityId() != currentLocked->entityId()
+                && bestVisible.dist + 1.5f < currentLockedDist) {
+              chosenTarget = bestVisible.entity;
+              chosenWorldPos = bestVisible.relTargetPos;
+              chosenDist = bestVisible.dist;
+              m_autoAimLosGraceUntilMs = nowMs + 350;
+            } else {
+              chosenTarget = currentLocked;
+              chosenWorldPos = currentLockedPos;
+              chosenDist = currentLockedDist;
+            }
+          } else if (currentLocked) {
+            chosenTarget = currentLocked;
+            chosenWorldPos = currentLockedPos;
+            chosenDist = currentLockedDist;
+          }
+        }
+
+        if (chosenTarget) {
+          m_autoAimLockedEntity = chosenTarget->entityId();
+          m_lastLockWorldPos = chosenWorldPos;
+          hasLockTarget = true;
+          targetScreenPos = camera.worldToScreen(chosenWorldPos);
+          targetInAutoAttackRange = chosenDist <= autoFireRange;
+        } else {
+          m_autoAimLockedEntity = NullEntityId;
+          m_autoAimLosGraceUntilMs = 0;
+        }
+      } else {
+        m_autoAimLockedEntity = NullEntityId;
+        m_autoAimLosGraceUntilMs = 0;
+      }
+
+      if (needWheelScan) {
+        List<HostileEntry> wheelHostiles;
+        size_t maxHostiles = 4;
+        for (auto const& entry : visibleHostiles) {
+          if (wheelHostiles.size() >= maxHostiles)
+            break;
+          wheelHostiles.append(entry);
+        }
+        if (manualTargetEntity) {
+          bool foundManual = false;
+          for (auto const& entry : wheelHostiles) {
+            if (entry.entity->entityId() == manualTargetEntity->entityId()) {
+              foundManual = true;
+              break;
+            }
+          }
+          if (!foundManual) {
+            if (wheelHostiles.size() >= maxHostiles)
+              wheelHostiles.last() = HostileEntry{manualTargetEntity, manualTargetWorldPos, manualTargetDist};
+            else
+              wheelHostiles.append(HostileEntry{manualTargetEntity, manualTargetWorldPos, manualTargetDist});
+          }
+        }
+
+        List<MainInterface::MobileLockCandidate> wheelCandidates;
+        for (auto const& entry : wheelHostiles) {
+          MainInterface::MobileLockCandidate cand;
+          cand.entityId = entry.entity->entityId();
+          cand.isHostile = true;
+          cand.isSelected = (cand.entityId == m_manualLockTarget || cand.entityId == m_autoAimLockedEntity);
+          cand.reachable = true;
+          cand.healthRatio = std::clamp(entry.entity->health() / std::max(1.0f, entry.entity->maxHealth()), 0.0f, 1.0f);
+          cand.distance = entry.dist;
+          cand.label = entry.entity->name();
+          cand.portrait = entry.entity->portrait(PortraitMode::Full);
+          wheelCandidates.append(std::move(cand));
+        }
+
+        struct InteractEntry {
+          InteractiveEntityPtr entity;
+          float dist;
+          bool reachable;
+        };
+        List<InteractEntry> nearbyInteracts;
+        float maxInteractCandDist = std::max(m_player->interactRadius() + 3.5f, 9.0f);
+        for (auto const& ie : world->query<InteractiveEntity>(RectF(playerPos - Vec2F::filled(maxInteractCandDist), playerPos + Vec2F::filled(maxInteractCandDist)))) {
+          if (!ie || !ie->isInteractive() || ie->entityId() == m_player->entityId())
+            continue;
+          if (is<Monster>(ie) || is<Player>(ie))
+            continue;
+          if (auto dmg = as<DamageBarEntity>(ie); dmg && isValidHostile(dmg))
+            continue;
+          Vec2F centerPos = ie->position() + ie->interactiveBoundBox().center();
+          float dist = world->geometry().diff(centerPos, playerPos).magnitude();
+          if (dist > maxInteractCandDist)
+            continue;
+          bool reachable = world->canReachEntity(playerPos, m_player->interactRadius(), ie->entityId());
+          nearbyInteracts.append(InteractEntry{ie, dist, reachable});
+        }
+        std::sort(nearbyInteracts.begin(), nearbyInteracts.end(), [](InteractEntry const& a, InteractEntry const& b) {
+          if (a.reachable != b.reachable)
+            return a.reachable > b.reachable;
+          return a.dist < b.dist;
+        });
+
+        size_t addedInteracts = 0;
+        for (auto const& entry : nearbyInteracts) {
+          if (addedInteracts >= 3)
+            break;
+          MainInterface::MobileLockCandidate cand;
+          cand.entityId = entry.entity->entityId();
+          cand.isHostile = false;
+          cand.isSelected = (cand.entityId == m_manualInteractTarget);
+          cand.reachable = entry.reachable;
+          cand.healthRatio = 1.0f;
+          cand.distance = entry.dist;
+          if (auto obj = as<Object>(entry.entity)) {
+            cand.label = obj->shortDescription();
+            cand.portrait = obj->cursorHintDrawables();
+          } else {
+            cand.label = entry.entity->name();
+            if (auto pe = as<PortraitEntity>(entry.entity))
+              cand.portrait = pe->portrait(PortraitMode::Full);
+          }
+          wheelCandidates.append(std::move(cand));
+          ++addedInteracts;
+        }
+
+        m_mainInterface->setMobileTargetWheelCandidates(std::move(wheelCandidates));
+      } else {
+        m_mainInterface->setMobileTargetWheelCandidates({});
+      }
+    } else {
+      m_autoAimLockedEntity = NullEntityId;
+      m_manualLockTarget = NullEntityId;
+      m_manualInteractTarget = NullEntityId;
+      m_autoAimLosGraceUntilMs = 0;
+      m_lastLockWorldPos = {};
+      m_lastMobileHealth = -1.0f;
+      m_mobileBarLocInitialized = false;
+      m_wasHoldingMiningTool = false;
+      m_mainInterface->setMobileTargetWheelCandidates({});
+    }
+
+    setMobileCombatState(inWorld, playerScreenPos, hasLockTarget, targetScreenPos,
+        targetInAutoAttackRange, hasInteractTarget, interactScreenPos,
+        manualAimBlocked, combatItemEquipped, chargeWeaponEquipped,
+        buildingItemEquipped, buildPlaceBackground, m_manualLockTarget != NullEntityId);
 #endif
     bool inputActive = m_mainInterface->textInputActive();
 #ifdef STAR_SYSTEM_SWITCH
@@ -2220,7 +2787,15 @@ void ClientApplication::updateRunning(float dt) {
           m_universeServer->addClient(UniverseConnection(P2PPacketSocket::open(std::move(p2pClient))));
       }
 
-      m_universeServer->setPause(m_mainInterface->escapeDialogOpen());
+#ifdef STAR_PLATFORM_MOBILE
+      m_mainInterface->setMobilePaused(m_mobilePaused);
+#endif
+      bool shouldPause = m_mainInterface->escapeDialogOpen() || m_mobilePaused;
+      m_universeServer->setPause(shouldPause);
+      if (m_universeServer->numberOfClients() <= 1 && m_universeClient && m_universeClient->isConnected() && m_universeClient->paused() != shouldPause)
+        m_universeClient->setPause(shouldPause);
+      if (shouldPause && m_player && m_player->inWorld())
+        m_player->refreshEquipmentWhilePaused();
     }
 
 #if defined(STAR_PLATFORM_MOBILE) && !defined(STAR_SYSTEM_SWITCH)
@@ -2367,6 +2942,9 @@ void ClientApplication::updateCamera(float dt) {
   }
 
   WorldCamera& camera = m_worldPainter->camera();
+  float targetZoom = m_root->configuration()->get("zoomLevel").optFloat().value(3.0f);
+  if (targetZoom > 0.0f)
+    camera.setTargetPixelRatio(targetZoom);
   camera.update(dt);
 
   if (m_mainInterface->fixedCamera()) {
@@ -2381,8 +2959,10 @@ void ClientApplication::updateCamera(float dt) {
   const float triggerRadius = 100.0f;
   const float deadzone = 0.1f;
   const float panFactor = 1.5f;
-  float cameraSpeedFactor = 30.0f / m_root->configuration()->get("cameraSpeedFactor").toFloat();
-  cameraSpeedFactor /= (dt * 60.f);
+  float configSpeed = std::max(0.05f, m_root->configuration()->get("cameraSpeedFactor").optFloat().value(1.0f));
+  float cameraSpeedFactor = 30.0f / configSpeed;
+  cameraSpeedFactor /= std::max(0.01f, dt * 60.f);
+  cameraSpeedFactor = std::max(1.0f, cameraSpeedFactor);
 
   auto playerCameraPosition = m_player->cameraPosition();
 

@@ -141,14 +141,13 @@ public:
   RpcPromise<Json> sendMainWorldMessage(String const& message, JsonArray const& args = {});
 
   bool paused() const;
+  void setPause(bool pause);
 
 private:
   struct ServerInfo {
     uint16_t players;
     uint16_t maxPlayers;
   };
-
-  void setPause(bool pause);
 
   void handlePackets(List<PacketPtr> const& packets);
   void reset();

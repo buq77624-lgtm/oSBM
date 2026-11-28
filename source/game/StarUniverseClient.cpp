@@ -943,10 +943,12 @@ bool UniverseClient::paused() const {
 void UniverseClient::setPause(bool pause) {
   *m_pause = pause;
 
-  if (pause)
-    m_universeClock->stop();
-  else
-    m_universeClock->start();
+  if (m_universeClock) {
+    if (pause)
+      m_universeClock->stop();
+    else
+      m_universeClock->start();
+  }
 }
 
 void UniverseClient::handlePackets(List<PacketPtr> const& packets) {

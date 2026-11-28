@@ -62,9 +62,94 @@
 #include "StarNpc.hpp"
 #include "StarCharSelection.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace Star {
+
+namespace {
+
+void drawRoundedRect(GuiContext* ctx, RectF const& rect, float radius, Vec4B fill, Vec4B border, float borderWidth) {
+  float r = std::clamp(radius, 0.0f, std::min(rect.width(), rect.height()) * 0.45f);
+  if (r < 1.0f) {
+    ctx->drawQuad(rect, fill);
+    if (borderWidth > 0.0f && border[3] > 0)
+      ctx->drawPolyLines(PolyF(rect), border, borderWidth);
+    return;
+  }
+
+  float x0 = rect.xMin();
+  float y0 = rect.yMin();
+  float x1 = rect.xMax();
+  float y1 = rect.yMax();
+
+  struct Corner {
+    Vec2F center;
+    float startAngle;
+  };
+  Corner corners[4] = {
+    {{x1 - r, y0 + r}, -Constants::pi * 0.5f},
+    {{x1 - r, y1 - r}, 0.0f},
+    {{x0 + r, y1 - r}, Constants::pi * 0.5f},
+    {{x0 + r, y0 + r}, Constants::pi}
+  };
+
+  List<Vec2F> pts;
+  constexpr int segs = 4;
+  for (int c = 0; c < 4; ++c) {
+    for (int s = 0; s <= segs; ++s) {
+      float a = corners[c].startAngle + (Constants::pi * 0.5f) * (float)s / (float)segs;
+      Vec2F p = corners[c].center + Vec2F(std::cos(a), std::sin(a)) * r;
+      if (pts.empty() || (p - pts.last()).magnitudeSquared() > 0.05f)
+        pts.append(p);
+    }
+  }
+  while (pts.size() > 2 && (pts.last() - pts.first()).magnitudeSquared() <= 0.05f)
+    pts.removeLast();
+
+  if (pts.size() < 3)
+    return;
+
+  Vec2F center = rect.center();
+  List<tuple<Vec2F, Vec2F, Vec2F>> tris;
+  tris.reserve(pts.size());
+  for (size_t i = 0; i < pts.size(); ++i)
+    tris.append({center, pts[i], pts[(i + 1) % pts.size()]});
+  ctx->drawTriangles(tris, fill);
+
+  if (borderWidth > 0.0f && border[3] > 0)
+    ctx->drawPolyLines(PolyF(std::move(pts)), border, borderWidth);
+}
+
+void drawCircleFilled(GuiContext* ctx, Vec2F const& center, float radius, Vec4B fill, int segments = 24) {
+  if (radius <= 0.0f || segments < 3)
+    return;
+  List<tuple<Vec2F, Vec2F, Vec2F>> tris;
+  tris.reserve(segments);
+  for (int i = 0; i < segments; ++i) {
+    float a0 = Constants::pi * 2.0f * (float)i / (float)segments;
+    float a1 = Constants::pi * 2.0f * (float)(i + 1) / (float)segments;
+    tris.append({center, center + Vec2F(std::cos(a0), std::sin(a0)) * radius, center + Vec2F(std::cos(a1), std::sin(a1)) * radius});
+  }
+  ctx->drawTriangles(tris, fill);
+}
+
+void drawArcLines(GuiContext* ctx, Vec2F const& center, float radius, float startAngle, float sweepAngle, Vec4B color, float lineWidth, int segments = 28) {
+  if (radius <= 0.0f || segments < 1 || std::abs(sweepAngle) < 1e-4f)
+    return;
+  int steps = std::max(1, (int)std::ceil(std::abs(sweepAngle) / (Constants::pi * 2.0f) * (float)segments));
+  Vec2F prev = center + Vec2F(std::cos(startAngle), std::sin(startAngle)) * radius;
+  for (int i = 1; i <= steps; ++i) {
+    float a = startAngle + sweepAngle * (float)i / (float)steps;
+    Vec2F next = center + Vec2F(std::cos(a), std::sin(a)) * radius;
+    if ((next - prev).magnitudeSquared() > 0.01f) {
+      ctx->drawLine(prev, next, color, lineWidth);
+      prev = next;
+    }
+  }
+}
+
+}
 
 static String actionWheelShortCount(uint64_t n) {
   if (n < 10000)
@@ -258,6 +343,125 @@ bool MainInterface::escapeDialogOpen() const {
   return m_paneManager.registeredPaneIsDisplayed(MainInterfacePanes::EscapeDialog) || m_paneManager.registeredPaneIsDisplayed(MainInterfacePanes::Options);
 }
 
+bool MainInterface::inventoryOpen() const {
+  return m_paneManager.registeredPaneIsDisplayed(MainInterfacePanes::Inventory);
+}
+
+bool MainInterface::actionWheelOpen() const {
+  return m_actionWheelActive;
+}
+
+void MainInterface::setMobilePaused(bool paused) {
+  m_mobilePaused = paused;
+  if (!paused)
+    m_mobilePauseBadgePointerDown = false;
+}
+
+void MainInterface::setMobilePauseResumeHandler(std::function<void()> cb) {
+  m_mobilePauseResumeHandler = std::move(cb);
+}
+
+void MainInterface::setHideTopRightMainBar(bool hide) {
+  if (m_hideTopRightMainBar != hide) {
+    m_hideTopRightMainBar = hide;
+    m_barsRecording.clear();
+  }
+  if (m_actionBar)
+    m_actionBar->setTopRightBarHidden(hide);
+}
+
+void MainInterface::setMobileTargetWheelCandidates(List<MobileLockCandidate> candidates) {
+  if (candidates.size() > 6)
+    candidates.resize(6);
+  m_mobileLockCandidates = std::move(candidates);
+}
+
+void MainInterface::setMobileTargetSelectHandler(std::function<void(EntityId, bool)> handler) {
+  m_mobileTargetSelectHandler = std::move(handler);
+}
+
+void MainInterface::setMobileTargetWheelConfig(bool enabled, Vec2F normPos, float size, bool vertical) {
+  m_mobileTargetWheelEnabled = enabled;
+  m_mobileTargetWheelPos = Vec2F(std::clamp(normPos[0], 0.0f, 1.0f), std::clamp(normPos[1], 0.0f, 1.0f));
+  m_mobileTargetWheelSize = std::clamp(size, 0.4f, 3.0f);
+  m_mobileTargetWheelVertical = vertical;
+  if (!enabled)
+    m_mobileTargetWheelPointerId.reset();
+}
+
+void MainInterface::setLastCustomBarIndex(CustomBarIndex index) {
+  m_lastCustomBarIndex = index;
+}
+
+void MainInterface::setBuildingHudVisible(bool visible) {
+  m_buildingHudVisible = visible;
+  if (!visible)
+    m_buildBadgePointerDown = false;
+}
+
+bool MainInterface::buildPlaceBackground() const {
+  return m_buildPlaceBackground;
+}
+
+bool MainInterface::mmWheelOpen() const {
+  return m_mmWheelActive;
+}
+
+void MainInterface::closeMmWheel() {
+  m_mmWheelActive = false;
+  m_mmWheelPointerDown = false;
+  m_mmWheelSelection = {};
+}
+
+void MainInterface::handleMmWheelEvent(bool open, bool confirm, bool cancel, Vec2F const& direction, Vec2F const& anchorNorm) {
+  if (open) {
+    if (m_disableHud || escapeDialogOpen() || !m_client->mainPlayer())
+      return;
+    // Mutual exclusion with the main Astrolabe.
+    m_actionWheelActive = false;
+    m_actionWheelPointerDown = false;
+    m_actionWheelType = ActionWheelType::Actions;
+    m_actionWheelSelection = {};
+
+    m_mmWheelActive = true;
+    m_mmWheelPointerDown = false;
+    m_mmWheelSelection = {};
+    m_mmWheelAnchorNorm = Vec2F(std::clamp(anchorNorm[0], 0.0f, 1.0f), std::clamp(anchorNorm[1], 0.0f, 1.0f));
+  }
+
+  if (!m_mmWheelActive)
+    return;
+
+  auto items = mmWheelItems();
+  Vec2F center;
+  float outerRadius = 0.0f;
+  float innerRadius = 0.0f;
+  mmWheelMetrics(center, outerRadius, innerRadius);
+  // Touch-gesture directions are normalized to the drag radius (1.0 == full
+  // swipe); map them onto the wheel's own geometry.
+  Vec2F offset = direction * outerRadius;
+  if (direction.magnitudeSquared() >= 0.25f * 0.25f) {
+    if (offset.magnitude() < innerRadius * 1.05f)
+      offset = offset.normalized() * (innerRadius * 1.05f);
+    if (offset.magnitude() > outerRadius)
+      offset = offset.normalized() * outerRadius * 0.95f;
+    m_mmWheelSelection = mmWheelSectorAt(offset, outerRadius, innerRadius, items.size());
+  } else if (!open) {
+    m_mmWheelSelection = {};
+  }
+
+  if (confirm) {
+    Maybe<size_t> selection = m_mmWheelSelection;
+    closeMmWheel();
+    if (selection)
+      activateMmWheelSector(*selection);
+    else
+      activateMmWheelHub();
+  } else if (cancel) {
+    closeMmWheel();
+  }
+}
+
 void MainInterface::openCraftingWindow(Json const& config, EntityId sourceEntityId) {
   if (m_craftingWindow && m_paneManager.isDisplayed(m_craftingWindow)) {
     m_paneManager.dismissPane(m_craftingWindow);
@@ -308,7 +512,54 @@ void MainInterface::togglePlainCraftingWindow() {
 }
 
 bool MainInterface::windowsOpen() const {
-  return (bool)m_paneManager.topPane({PaneLayer::Window});
+  return (bool)m_paneManager.topPane({PaneLayer::Window, PaneLayer::ModalWindow});
+}
+
+bool MainInterface::pointHitsHud(Vec2F const& mousePos) const {
+  if (m_disableHud)
+    return false;
+
+  if (m_actionWheelActive || m_mmWheelActive)
+    return true;
+
+  if (m_mobilePaused && !escapeDialogOpen() && mobilePauseBadgeRect().contains(mousePos))
+    return true;
+
+  if (buildingModeBadgeVisible() && buildingModeBadgeRect().padded(2.0f * interfaceScale()).contains(mousePos))
+    return true;
+
+  if (inventoryOpen() && !escapeDialogOpen() && !m_paneManager.topPane({PaneLayer::ModalWindow}) && invDockPanelRect().contains(mousePos))
+    return true;
+
+  if (mobileTargetWheelVisible()) {
+    float scale = interfaceScale();
+    for (auto const& med : mobileTargetWheelLayout()) {
+      if ((mousePos - med.center).magnitude() <= med.radius + 4.0f * scale
+          || med.badgeRect.padded(2.0f * scale).contains(mousePos))
+        return true;
+    }
+  }
+
+  if (!m_hideTopRightMainBar) {
+    if (overButton(m_config->mainBarInventoryButtonPoly, mousePos)
+        || overButton(m_config->mainBarCraftButtonPoly, mousePos)
+        || overButton(m_config->mainBarCodexButtonPoly, mousePos)
+        || overButton(m_config->mainBarQuestLogButtonPoly, mousePos)
+        || overButton(m_config->mainBarMmUpgradeButtonPoly, mousePos)
+        || overButton(m_config->mainBarCollectionsButtonPoly, mousePos)
+        || (overButton(m_config->mainBarDeployButtonPoly, mousePos) && (!m_config->mobileHud || m_client->canBeamDown(true)))
+        || (overButton(m_config->mainBarBeamButtonPoly, mousePos) && ((m_config->mobileHud && m_client->canBeamUp()) || m_client->canBeamDown()))) {
+      return true;
+    }
+  }
+
+  if (auto pane = m_paneManager.getPaneAt(Vec2I::round(mousePos / interfaceScale()))) {
+    if (pane == m_chat && !m_chat->hasFocus() && m_chat->visible() <= 0.1f)
+      return false;
+    return true;
+  }
+
+  return false;
 }
 
 MerchantPanePtr MainInterface::activeMerchantPane() const {
@@ -336,6 +587,234 @@ bool MainInterface::handleInputEvent(InputEvent const& event) {
 
   if (auto directionalAim = event.ptr<DirectionalAimEvent>())
     return handleDirectionalAimEvent(*directionalAim);
+
+  if (!m_disableHud && m_actionWheelActive) {
+    Vec2F center;
+    float outerRadius = 0.0f;
+    float innerRadius = 0.0f;
+    actionWheelMetrics(center, outerRadius, innerRadius);
+
+    auto updateWheelFromPos = [&](Vec2F const& pos) {
+      Vec2F offset = pos - center;
+      float dist = offset.magnitude();
+      if (dist >= innerRadius * 0.85f && dist <= outerRadius * 1.25f && dist > 1e-3f) {
+        Vec2F dir = offset / std::max(1.0f, outerRadius);
+        if (dir.magnitudeSquared() < 0.30f)
+          dir = offset.normalized() * 0.60f;
+        updateActionWheelSelection(dir);
+      } else {
+        m_actionWheelSelection = {};
+      }
+    };
+
+    if (auto mouseMove = event.ptr<MouseMoveEvent>()) {
+      updateWheelFromPos(mouseMove->mousePosition);
+      return true;
+    } else if (auto mouseDown = event.ptr<MouseButtonDownEvent>(); mouseDown && mouseDown->mouseButton == MouseButton::Left) {
+      updateWheelFromPos(mouseDown->mousePosition);
+      m_actionWheelPointerDown = true;
+      return true;
+    } else if (auto mouseUp = event.ptr<MouseButtonUpEvent>(); mouseUp && mouseUp->mouseButton == MouseButton::Left) {
+      if (m_actionWheelPointerDown) {
+        m_actionWheelPointerDown = false;
+        updateWheelFromPos(mouseUp->mousePosition);
+        if (m_actionWheelSelection)
+          activateActionWheelSelection();
+        m_actionWheelActive = false;
+        m_actionWheelType = ActionWheelType::Actions;
+        m_actionWheelSelection = {};
+        return true;
+      }
+    }
+  }
+
+  if (m_mmWheelActive && (m_disableHud || escapeDialogOpen()))
+    closeMmWheel();
+
+  if (m_mmWheelActive) {
+    Vec2F center;
+    float outerRadius = 0.0f;
+    float innerRadius = 0.0f;
+    mmWheelMetrics(center, outerRadius, innerRadius);
+    size_t itemCount = mmWheelItems().size();
+
+    enum class MmRegion { Hub, Sector, Outside };
+    auto regionAt = [&](Vec2F const& pos, Maybe<size_t>& sector) -> MmRegion {
+      Vec2F offset = pos - center;
+      float dist = offset.magnitude();
+      sector = {};
+      if (dist < innerRadius * 0.92f)
+        return MmRegion::Hub;
+      if (dist <= outerRadius * 1.2f) {
+        sector = mmWheelSectorAt(offset, outerRadius, innerRadius, itemCount);
+        return sector ? MmRegion::Sector : MmRegion::Hub;
+      }
+      return MmRegion::Outside;
+    };
+
+    if (auto mouseMove = event.ptr<MouseMoveEvent>()) {
+      Maybe<size_t> sector;
+      regionAt(mouseMove->mousePosition, sector);
+      m_mmWheelSelection = sector;
+      return true;
+    } else if (auto mouseDown = event.ptr<MouseButtonDownEvent>()) {
+      Maybe<size_t> sector;
+      MmRegion region = regionAt(mouseDown->mousePosition, sector);
+      if (region == MmRegion::Outside) {
+        // Tap outside the mini-astrolabe cancels it cleanly.
+        closeMmWheel();
+        return true;
+      }
+      m_mmWheelSelection = sector;
+      m_mmWheelPointerDown = mouseDown->mouseButton == MouseButton::Left;
+      return true;
+    } else if (auto mouseUp = event.ptr<MouseButtonUpEvent>()) {
+      if (mouseUp->mouseButton == MouseButton::Left && m_mmWheelPointerDown) {
+        m_mmWheelPointerDown = false;
+        Maybe<size_t> sector;
+        MmRegion region = regionAt(mouseUp->mousePosition, sector);
+        closeMmWheel();
+        if (region == MmRegion::Sector && sector)
+          activateMmWheelSector(*sector);
+        else if (region == MmRegion::Hub)
+          activateMmWheelHub();
+      }
+      return true;
+    } else if (event.is<MouseWheelEvent>()) {
+      return true;
+    }
+  }
+
+  if (buildingModeBadgeVisible()) {
+    RectF badgeRect = buildingModeBadgeRect().padded(2.0f * interfaceScale());
+    if (auto mouseDown = event.ptr<MouseButtonDownEvent>(); mouseDown && mouseDown->mouseButton == MouseButton::Left) {
+      if (badgeRect.contains(mouseDown->mousePosition)) {
+        m_buildBadgePointerDown = true;
+        return true;
+      }
+    } else if (auto mouseUp = event.ptr<MouseButtonUpEvent>(); mouseUp && mouseUp->mouseButton == MouseButton::Left && m_buildBadgePointerDown) {
+      m_buildBadgePointerDown = false;
+      if (badgeRect.contains(mouseUp->mousePosition))
+        m_buildPlaceBackground = !m_buildPlaceBackground;
+      return true;
+    }
+  } else {
+    m_buildBadgePointerDown = false;
+  }
+
+  if (!m_disableHud && m_mobilePaused && !escapeDialogOpen()) {
+    if (auto mouseDown = event.ptr<MouseButtonDownEvent>(); mouseDown && mouseDown->mouseButton == MouseButton::Left) {
+      if (mobilePauseBadgeRect().contains(mouseDown->mousePosition)) {
+        m_mobilePauseBadgePointerDown = true;
+        return true;
+      }
+    } else if (auto mouseUp = event.ptr<MouseButtonUpEvent>(); mouseUp && mouseUp->mouseButton == MouseButton::Left) {
+      if (m_mobilePauseBadgePointerDown) {
+        m_mobilePauseBadgePointerDown = false;
+        if (mobilePauseBadgeRect().contains(mouseUp->mousePosition) && m_mobilePauseResumeHandler)
+          m_mobilePauseResumeHandler();
+        return true;
+      }
+    }
+  } else {
+    m_mobilePauseBadgePointerDown = false;
+  }
+
+  if (!m_disableHud && inventoryOpen() && !escapeDialogOpen() && !m_paneManager.topPane({PaneLayer::ModalWindow})) {
+    RectF panel = invDockPanelRect();
+    float gapPad = 1.0f * interfaceScale();
+    auto findDockCell = [&](Vec2F const& pos) -> Maybe<size_t> {
+      Maybe<size_t> bestCell;
+      float bestDistSq = std::numeric_limits<float>::max();
+      for (size_t k = 0; k < 8; ++k) {
+        RectF cell = invDockCellRect(k);
+        if (cell.padded(gapPad).contains(pos)) {
+          float distSq = (pos - cell.center()).magnitudeSquared();
+          if (distSq < bestDistSq) {
+            bestDistSq = distSq;
+            bestCell = k;
+          }
+        }
+      }
+      return bestCell;
+    };
+
+    if (auto mouseDown = event.ptr<MouseButtonDownEvent>(); mouseDown && mouseDown->mouseButton == MouseButton::Left) {
+      if (panel.contains(mouseDown->mousePosition)) {
+        m_invDockPointerDown = true;
+        if (auto cell = findDockCell(mouseDown->mousePosition)) {
+          if (*cell == 0) {
+            m_invDockSecondary = !m_invDockSecondary;
+            m_invDockClearMode = false;
+          } else if (*cell == 7) {
+            m_invDockClearMode = !m_invDockClearMode;
+          } else {
+            CustomBarIndex idx = (CustomBarIndex)(*cell - 1);
+            if (auto swapItem = inv->swapSlotItem()) {
+              if (!m_invDockSecondary || itemSafeTwoHanded(swapItem))
+                inv->setCustomBarPrimarySlot(idx, InventorySlot(SwapSlot()));
+              else
+                inv->setCustomBarSecondarySlot(idx, InventorySlot(SwapSlot()));
+              inv->clearSwap();
+            } else if (m_invDockClearMode) {
+              auto primarySlot = inv->customBarPrimarySlot(idx);
+              if (!m_invDockSecondary || (primarySlot && itemSafeTwoHanded(inv->itemsAt(*primarySlot))))
+                inv->setCustomBarPrimarySlot(idx, {});
+              else
+                inv->setCustomBarSecondarySlot(idx, {});
+              m_invDockClearMode = false;
+            } else {
+              inv->selectActionBarLocation(idx);
+            }
+          }
+        }
+        return true;
+      }
+    } else if (auto mouseMove = event.ptr<MouseMoveEvent>(); mouseMove && m_invDockPointerDown) {
+      if (!inv->swapSlotItem() && !m_invDockClearMode && panel.contains(mouseMove->mousePosition)) {
+        if (auto cell = findDockCell(mouseMove->mousePosition)) {
+          if (*cell >= 1 && *cell <= 6)
+            inv->selectActionBarLocation((CustomBarIndex)(*cell - 1));
+        }
+      }
+      return true;
+    } else if (auto mouseUp = event.ptr<MouseButtonUpEvent>(); mouseUp && mouseUp->mouseButton == MouseButton::Left && m_invDockPointerDown) {
+      m_invDockPointerDown = false;
+      return true;
+    }
+  } else {
+    m_invDockPointerDown = false;
+  }
+
+  if (mobileTargetWheelVisible()) {
+    float scale = interfaceScale();
+    auto medallions = mobileTargetWheelLayout();
+    auto findMedallion = [&](Vec2F const& pos, float extraPad) -> Maybe<MobileTargetMedallion> {
+      for (auto const& med : medallions) {
+        if ((pos - med.center).magnitude() <= med.radius + extraPad
+            || med.badgeRect.padded(extraPad * 0.5f).contains(pos))
+          return med;
+      }
+      return {};
+    };
+
+    if (auto mouseDown = event.ptr<MouseButtonDownEvent>(); mouseDown && mouseDown->mouseButton == MouseButton::Left) {
+      if (auto med = findMedallion(mouseDown->mousePosition, 4.0f * scale)) {
+        m_mobileTargetWheelPointerId = med->entityId;
+        return true;
+      }
+    } else if (auto mouseUp = event.ptr<MouseButtonUpEvent>(); mouseUp && mouseUp->mouseButton == MouseButton::Left && m_mobileTargetWheelPointerId) {
+      EntityId downId = *m_mobileTargetWheelPointerId;
+      m_mobileTargetWheelPointerId.reset();
+      if (auto med = findMedallion(mouseUp->mousePosition, 6.0f * scale)) {
+        if (med->entityId == downId && m_mobileTargetSelectHandler)
+          m_mobileTargetSelectHandler(med->entityId, med->isHostile);
+      }
+      return true;
+    }
+  } else {
+    m_mobileTargetWheelPointerId.reset();
+  }
 
   InputEvent effectiveEvent = event;
   if (m_mobileDirectionalAimActive) {
@@ -967,6 +1446,15 @@ void MainInterface::update(float dt) {
       pair.second->setSize(Vec2I(m_guiContext->windowInterfaceSize()));
     pair.second->update(dt);
   }
+
+  if (!inventoryOpen() || escapeDialogOpen() || m_paneManager.topPane({PaneLayer::ModalWindow})) {
+    m_invDockPointerDown = false;
+    m_invDockClearMode = false;
+  }
+  if (!m_mobilePaused || escapeDialogOpen())
+    m_mobilePauseBadgePointerDown = false;
+  if (windowsOpen() || escapeDialogOpen() || m_actionWheelActive || m_mobileLockCandidates.empty())
+    m_mobileTargetWheelPointerId.reset();
 }
 
 void MainInterface::renderInWorldElements() {
@@ -982,6 +1470,7 @@ void MainInterface::renderInWorldElements() {
 bool MainInterface::hudSafeToReplay() const {
   return !m_disableHud
       && !m_actionWheelActive
+      && !m_mmWheelActive
       && !m_cursorDraggingCached
       && !m_clientCommandProcessor->debugDisplayEnabled()
       && m_paneManager.displayedPanesVersion() == m_hudRenderedPanesVersion;
@@ -1024,6 +1513,11 @@ void MainInterface::render() {
   // replay the recorded primitives in between.
   ++m_barsRenderFrame;
   {
+    float currentScale = interfaceScale();
+    if (m_lastBarsInterfaceScale != currentScale) {
+      m_barsRecording.clear();
+      m_lastBarsInterfaceScale = currentScale;
+    }
     int64_t nowUs = Time::monotonicMicroseconds();
     int64_t gapUs = m_lastBarsRenderTimeUs != 0 ? nowUs - m_lastBarsRenderTimeUs : 0;
     bool underLoad = gapUs > 50000;
@@ -1042,7 +1536,8 @@ void MainInterface::render() {
       renderMessages();
       renderMonsterHealthBar();
       renderSpecialDamageBar();
-      renderMainBar();
+      if (!m_hideTopRightMainBar)
+        renderMainBar();
       // Standalone canvases are recorded with the bar group: canvas draw ops
       // are written by Lua scripts that execute inside the sim tick, so the
       // pure-replay frames (which may overlap that tick) must not iterate
@@ -1068,7 +1563,12 @@ void MainInterface::render() {
 #ifdef STAR_SYSTEM_SWITCH
   miLap(s_miWindows);
 #endif
+  renderInventoryQuickDock();
+  renderMobileTargetWheel();
+  renderBuildingModeBadge();
+  renderMobilePauseBadge();
   renderActionWheel();
+  renderManipulatorWheel();
   if (!m_cursorDrawnSeparately)
     renderCursor();
   m_hudRenderedPanesVersion = m_paneManager.displayedPanesVersion();
@@ -1490,6 +1990,11 @@ void MainInterface::renderSpecialDamageBar() {
 }
 
 void MainInterface::renderMainBar() {
+  if (m_hideTopRightMainBar) {
+    m_cursorTooltip = {};
+    return;
+  }
+
   Vec2F barPos = mainBarPosition();
 
   m_cursorTooltip = {};
@@ -1640,6 +2145,625 @@ void MainInterface::renderMainBar() {
       assets->json("/interface.config:cursorTooltip.questsText").toString());
 }
 
+void MainInterface::actionWheelMetrics(Vec2F& center, float& outerRadius, float& innerRadius) const {
+  Vec2F screenSize(windowWidth(), windowHeight());
+  center = screenSize / 2.0f;
+  float shortSide = std::max(1.0f, std::min(screenSize[0], screenSize[1]));
+  float scale = interfaceScale();
+  outerRadius = std::clamp(shortSide * 0.22f, 82.0f * scale, 136.0f * scale);
+  innerRadius = outerRadius * 0.46f;
+}
+
+RectF MainInterface::mobilePauseBadgeRect() const {
+  float scale = interfaceScale();
+  Vec2F size(76.0f * scale, 18.0f * scale);
+  Vec2F center(windowWidth() * 0.5f, windowHeight() - 48.0f * scale);
+  return RectF::withCenter(center, size);
+}
+
+void MainInterface::renderMobilePauseBadge() {
+  if (!m_mobilePaused || escapeDialogOpen())
+    return;
+
+  float scale = interfaceScale();
+  RectF rect = mobilePauseBadgeRect();
+  drawRoundedRect(m_guiContext, rect, rect.height() * 0.45f, Vec4B(18, 24, 30, 212), Vec4B(220, 198, 128, 225), 1.2f * scale);
+
+  float barW = 2.4f * scale;
+  float barH = 8.0f * scale;
+  float barGap = 2.2f * scale;
+  float iconLeft = rect.xMin() + 12.0f * scale;
+  float barY = rect.center()[1] - barH * 0.5f;
+  m_guiContext->drawQuad(RectF::withSize({iconLeft, barY}, {barW, barH}), Vec4B(245, 228, 158, 245));
+  m_guiContext->drawQuad(RectF::withSize({iconLeft + barW + barGap, barY}, {barW, barH}), Vec4B(245, 228, 158, 245));
+
+  m_guiContext->setTextStyle(m_config->textStyle);
+  m_guiContext->setFontSize(6, scale);
+  m_guiContext->setFontColor(Vec4B(245, 246, 242, 250));
+  m_guiContext->renderText("PAUSED", TextPositioning(
+      Vec2F(iconLeft + barW * 2.0f + barGap + 5.5f * scale, rect.center()[1]),
+      HorizontalAnchor::LeftAnchor,
+      VerticalAnchor::VMidAnchor));
+  m_guiContext->clearTextStyle();
+}
+
+RectF MainInterface::invDockPanelRect() const {
+  float scale = interfaceScale();
+  float maxW = std::max(140.0f, (float)windowWidth() - 12.0f * scale);
+  float unitScale = std::min(scale, maxW / 198.0f);
+  float cellSize = 22.0f * unitScale;
+  float gap = 2.0f * unitScale;
+  float padX = 4.0f * unitScale;
+  float padY = 4.0f * unitScale;
+  float panelW = 8.0f * cellSize + 7.0f * gap + 2.0f * padX;
+  float panelH = cellSize + 2.0f * padY;
+
+  // Attach the dock directly below the Inventory window.
+  auto invPane = m_paneManager.registeredPane(MainInterfacePanes::Inventory);
+  RectF invRect = invPane ? RectF(invPane->screenBoundRect()).scaled(scale) : RectF::null();
+  float x = !invRect.isNull()
+      ? std::clamp(invRect.center()[0] - panelW * 0.5f, 4.0f * scale, std::max(4.0f * scale, (float)windowWidth() - panelW - 4.0f * scale))
+      : ((float)windowWidth() - panelW) * 0.5f;
+  float y = !invRect.isNull()
+      ? std::clamp(invRect.yMin() - panelH - 3.0f * scale, 4.0f * scale, std::max(4.0f * scale, (float)windowHeight() - panelH - 4.0f * scale))
+      : 10.0f * scale;
+  return RectF::withSize(Vec2F(x, y), Vec2F(panelW, panelH));
+}
+
+RectF MainInterface::invDockCellRect(size_t cellIndex) const {
+  RectF panel = invDockPanelRect();
+  float scale = interfaceScale();
+  float maxW = std::max(140.0f, (float)windowWidth() - 12.0f * scale);
+  float unitScale = std::min(scale, maxW / 198.0f);
+  float cellSize = 22.0f * unitScale;
+  float gap = 2.0f * unitScale;
+  float padX = 4.0f * unitScale;
+  float padY = 4.0f * unitScale;
+  return RectF::withSize(panel.min() + Vec2F(padX + (float)cellIndex * (cellSize + gap), padY), Vec2F::filled(cellSize));
+}
+
+void MainInterface::renderInventoryQuickDock() {
+  if (!inventoryOpen() || escapeDialogOpen() || m_paneManager.topPane({PaneLayer::ModalWindow}))
+    return;
+  if (m_hudForceReplay)
+    return;
+
+  auto player = m_client->mainPlayer();
+  auto inv = player ? player->inventory() : PlayerInventoryPtr();
+  if (!inv)
+    return;
+
+  float scale = interfaceScale();
+  RectF panel = invDockPanelRect();
+  drawRoundedRect(m_guiContext, panel, 4.5f * scale, Vec4B(16, 20, 24, 222), Vec4B(118, 134, 146, 232), 1.2f * scale);
+
+  ItemPtr swapItem = inv->swapSlotItem();
+  bool hasSwap = (bool)swapItem;
+
+  // Cell 0: [L] / [R] hand toggle
+  {
+    RectF lrRect = invDockCellRect(0);
+    Vec4B fill = m_invDockSecondary ? Vec4B(74, 52, 20, 225) : Vec4B(24, 62, 78, 225);
+    Vec4B border = m_invDockSecondary ? Vec4B(245, 185, 72, 245) : Vec4B(90, 215, 245, 245);
+    Vec4B textCol = m_invDockSecondary ? Vec4B(255, 220, 128, 255) : Vec4B(150, 242, 255, 255);
+    drawRoundedRect(m_guiContext, lrRect, 2.5f * scale, fill, border, 1.2f * scale);
+    m_guiContext->setTextStyle(m_config->textStyle);
+    m_guiContext->setFontSize(7, scale);
+    m_guiContext->setFontColor(textCol);
+    m_guiContext->renderText(m_invDockSecondary ? "R" : "L", TextPositioning(lrRect.center(), HorizontalAnchor::HMidAnchor, VerticalAnchor::VMidAnchor));
+    m_guiContext->clearTextStyle();
+  }
+
+  auto drawFittedIcon = [&](ItemPtr const& item, Vec2F const& center, float maxDrawSize, bool secondaryIcon, Vec4B tint) {
+    drawFittedItemIcon(item, center, maxDrawSize, secondaryIcon, tint, true);
+  };
+
+  auto selectedLoc = inv->selectedActionBarLocation();
+  for (uint8_t i = 0; i < 6; ++i) {
+    RectF cellRect = invDockCellRect((size_t)i + 1);
+    float cellSize = cellRect.width();
+    auto primarySlot = inv->customBarPrimarySlot(i);
+    auto secondarySlot = inv->customBarSecondarySlot(i);
+    ItemPtr primaryItem = primarySlot ? inv->itemsAt(*primarySlot) : ItemPtr();
+    ItemPtr secondaryItem = secondarySlot ? inv->itemsAt(*secondarySlot) : ItemPtr();
+    bool twoHanded = itemSafeTwoHanded(primaryItem);
+    bool isSelected = selectedLoc == SelectedActionBarLocation((CustomBarIndex)i);
+
+    Vec4B fill = Vec4B(26, 30, 34, 224);
+    Vec4B border = Vec4B(84, 92, 98, 220);
+    float borderWidth = 1.0f * scale;
+    if (isSelected) {
+      fill = Vec4B(44, 54, 64, 236);
+      border = Vec4B(235, 245, 255, 250);
+      borderWidth = 1.5f * scale;
+    } else if (hasSwap) {
+      fill = Vec4B(66, 54, 24, 228);
+      border = Vec4B(245, 205, 85, 245);
+      borderWidth = 1.4f * scale;
+    } else if (m_invDockClearMode && (primaryItem || secondaryItem)) {
+      fill = Vec4B(58, 26, 28, 228);
+      border = Vec4B(228, 96, 96, 240);
+      borderWidth = 1.3f * scale;
+    }
+
+    drawRoundedRect(m_guiContext, cellRect, 2.5f * scale, fill, border, borderWidth);
+
+    ItemPtr countItem;
+    float maxDrawSize = cellSize * 0.72f;
+    if (!m_invDockSecondary) {
+      if (primaryItem) {
+        drawFittedIcon(primaryItem, cellRect.center(), maxDrawSize, false, Vec4B::filled(255));
+        countItem = primaryItem;
+      } else if (secondaryItem) {
+        drawFittedIcon(secondaryItem, cellRect.center(), maxDrawSize, false, Vec4B(190, 200, 210, 150));
+      }
+      if (secondaryItem && !twoHanded && primaryItem) {
+        drawCircleFilled(m_guiContext, Vec2F(cellRect.xMax() - 3.2f * scale, cellRect.yMax() - 3.2f * scale),
+            2.0f * scale, Vec4B(245, 185, 72, 235), 10);
+      }
+    } else {
+      if (twoHanded && primaryItem) {
+        drawFittedIcon(primaryItem, cellRect.center(), maxDrawSize, true, Vec4B(210, 200, 175, 155));
+      } else if (secondaryItem) {
+        drawFittedIcon(secondaryItem, cellRect.center(), maxDrawSize, false, Vec4B::filled(255));
+        countItem = secondaryItem;
+      } else if (primaryItem) {
+        drawFittedIcon(primaryItem, cellRect.center(), maxDrawSize, false, Vec4B(165, 175, 185, 115));
+      }
+    }
+
+    m_guiContext->setTextStyle(m_config->textStyle);
+    m_guiContext->setFontSize(5, scale);
+    m_guiContext->setFontColor(isSelected ? Vec4B(255, 240, 150, 255) : Vec4B(218, 226, 232, 235));
+    m_guiContext->renderText(toString((unsigned)i + 1), TextPositioning(
+        Vec2F(cellRect.xMin() + 1.5f * scale, cellRect.yMax() - 1.0f * scale),
+        HorizontalAnchor::LeftAnchor,
+        VerticalAnchor::TopAnchor));
+
+    if (countItem && countItem->count() > 1) {
+      m_guiContext->setFontSize(5, scale);
+      m_guiContext->setFontColor(Vec4B(245, 245, 238, 255));
+      m_guiContext->renderText(actionWheelShortCount(countItem->count()), TextPositioning(
+          Vec2F(cellRect.xMax() - 1.5f * scale, cellRect.yMin() + 1.5f * scale),
+          HorizontalAnchor::RightAnchor,
+          VerticalAnchor::BottomAnchor));
+    }
+    m_guiContext->clearTextStyle();
+  }
+
+  // Cell 7: [CLR] toggle
+  {
+    RectF clrRect = invDockCellRect(7);
+    Vec4B fill = m_invDockClearMode ? Vec4B(112, 32, 34, 238) : Vec4B(42, 30, 32, 222);
+    Vec4B border = m_invDockClearMode ? Vec4B(255, 112, 112, 250) : Vec4B(148, 102, 102, 220);
+    Vec4B textCol = m_invDockClearMode ? Vec4B(255, 226, 226, 255) : Vec4B(220, 176, 176, 245);
+    drawRoundedRect(m_guiContext, clrRect, 2.5f * scale, fill, border, 1.2f * scale);
+    m_guiContext->setTextStyle(m_config->textStyle);
+    m_guiContext->setFontSize(5, scale);
+    m_guiContext->setFontColor(textCol);
+    m_guiContext->renderText("CLR", TextPositioning(clrRect.center(), HorizontalAnchor::HMidAnchor, VerticalAnchor::VMidAnchor));
+    m_guiContext->clearTextStyle();
+  }
+}
+
+bool MainInterface::mobileTargetWheelVisible() const {
+  return !m_disableHud
+      && m_mobileTargetWheelEnabled
+      && !m_mobileLockCandidates.empty()
+      && !windowsOpen()
+      && !escapeDialogOpen()
+      && !m_actionWheelActive
+      && !m_mmWheelActive
+      && !(m_chat && m_chat->hasFocus())
+      && (m_cinematicOverlay ? m_cinematicOverlay->completed() : true)
+      && !m_paneManager.topPane({PaneLayer::Window, PaneLayer::ModalWindow});
+}
+
+List<MainInterface::MobileTargetMedallion> MainInterface::mobileTargetWheelLayout() const {
+  List<MobileTargetMedallion> out;
+  size_t count = std::min<size_t>(m_mobileLockCandidates.size(), 6);
+  if (count == 0)
+    return out;
+
+  float scale = interfaceScale();
+  float w = (float)windowWidth();
+  float h = (float)windowHeight();
+  float twSize = std::clamp(m_mobileTargetWheelSize, 0.45f, 2.4f);
+  float maxRadius = std::max(48.0f, std::min(w, h) * 0.085f);
+  float medRadius = std::clamp(13.0f * scale * twSize, 11.0f, maxRadius);
+  float unitScale = medRadius / 13.0f;
+  float spacing = medRadius * 2.38f;
+  float badgeH = std::clamp(8.5f * unitScale, 10.0f, medRadius * 0.72f);
+  float badgeGap = std::clamp(2.5f * unitScale, 2.5f, medRadius * 0.25f);
+  bool vertical = m_mobileTargetWheelVertical;
+
+  auto badgeSizeFor = [&](MobileLockCandidate const& cand) {
+    float bw = std::clamp((cand.isHostile ? 23.0f : 14.0f) * unitScale, cand.isHostile ? 26.0f : 16.0f, medRadius * 2.15f);
+    return Vec2F(bw, badgeH);
+  };
+
+  // Offsets of each medallion relative to the group center.
+  List<Vec2F> offsets;
+  float half = (float)(count - 1) * 0.5f;
+  for (size_t i = 0; i < count; ++i) {
+    float t = ((float)i - half) * spacing;
+    // Vertical columns list the first candidate at the top.
+    offsets.append(vertical ? Vec2F(0.0f, -t) : Vec2F(t, 0.0f));
+  }
+
+  auto badgeCenterFor = [&](Vec2F const& medCenter, Vec2F const& badgeSize) {
+    // Horizontal rows tag underneath; vertical columns tag to the left so tags
+    // never overlap the next medallion.
+    if (vertical)
+      return medCenter + Vec2F(-medRadius - badgeGap - badgeSize[0] * 0.5f, 0.0f);
+    return medCenter + Vec2F(0.0f, -medRadius - badgeGap - badgeSize[1] * 0.5f);
+  };
+
+  // Bounding box of the whole group (medallions + tags + selection ring).
+  float ringPad = std::max(3.0f, medRadius * 0.22f);
+  RectF groupBounds = RectF::null();
+  for (size_t i = 0; i < count; ++i) {
+    Vec2F c = offsets[i];
+    groupBounds.combine(RectF::withCenter(c, Vec2F::filled((medRadius + ringPad) * 2.0f)));
+    Vec2F badgeSize = badgeSizeFor(m_mobileLockCandidates[i]);
+    groupBounds.combine(RectF::withCenter(badgeCenterFor(c, badgeSize), badgeSize));
+  }
+
+  Vec2F center(m_mobileTargetWheelPos[0] * w, (1.0f - m_mobileTargetWheelPos[1]) * h);
+
+  // Clamp inside the viewport while respecting user placement.
+  float margin = 6.0f * scale;
+  float minX = margin - groupBounds.xMin();
+  float maxX = w - margin - groupBounds.xMax();
+  float minY = margin - groupBounds.yMin();
+  float maxY = h - margin - groupBounds.yMax();
+  center[0] = maxX >= minX ? std::clamp(center[0], minX, maxX) : (minX + maxX) * 0.5f;
+  center[1] = maxY >= minY ? std::clamp(center[1], minY, maxY) : (minY + maxY) * 0.5f;
+
+  for (size_t i = 0; i < count; ++i) {
+    auto const& cand = m_mobileLockCandidates[i];
+    Vec2F medCenter = center + offsets[i];
+    Vec2F badgeSize = badgeSizeFor(cand);
+    RectF badgeRect = RectF::withCenter(badgeCenterFor(medCenter, badgeSize), badgeSize);
+    out.append(MobileTargetMedallion{cand.entityId, cand.isHostile, medCenter, medRadius, badgeRect, i});
+  }
+  return out;
+}
+
+void MainInterface::renderMobileTargetWheel() {
+  if (!mobileTargetWheelVisible())
+    return;
+
+  float scale = interfaceScale();
+  auto medallions = mobileTargetWheelLayout();
+  for (auto const& med : medallions) {
+    auto const& cand = m_mobileLockCandidates[med.candidateIndex];
+    float unitScale = std::max(0.75f, med.radius / 13.0f);
+
+    Vec4B discFill = cand.isHostile ? Vec4B(26, 18, 22, 214) : Vec4B(16, 26, 32, 214);
+    drawCircleFilled(m_guiContext, med.center, med.radius, discFill, 28);
+
+    // Subtle track ring
+    drawArcLines(m_guiContext, med.center, med.radius, 0.0f, Constants::pi * 2.0f, Vec4B(50, 56, 62, 180), 1.4f * unitScale, 28);
+
+    // Health / reach outer arc
+    float ratio = cand.isHostile ? std::clamp(cand.healthRatio, 0.0f, 1.0f) : 1.0f;
+    Vec4B arcColor = cand.isHostile
+        ? Vec4B(226, 62, 68, 245)
+        : (cand.reachable ? Vec4B(88, 232, 240, 245) : Vec4B(94, 140, 162, 195));
+    if (ratio > 0.01f) {
+      drawArcLines(m_guiContext, med.center, med.radius, Constants::pi * 0.5f,
+          -Constants::pi * 2.0f * ratio, arcColor, 1.8f * unitScale, 28);
+    }
+
+    if (cand.isSelected) {
+      drawArcLines(m_guiContext, med.center, med.radius + 2.4f * unitScale, 0.0f, Constants::pi * 2.0f,
+          Vec4B(255, 215, 78, 255), 1.9f * unitScale, 32);
+    }
+
+    List<Drawable> portrait = cand.portrait;
+    RectF bounds = Drawable::boundBoxAll(portrait, true);
+    if (!portrait.empty() && !bounds.isNull() && (bounds.width() > 1e-4f || bounds.height() > 1e-4f)) {
+      float targetDiam = med.radius * 1.42f;
+      float fitW = bounds.width() > 1e-4f ? targetDiam / bounds.width() : targetDiam;
+      float fitH = bounds.height() > 1e-4f ? targetDiam / bounds.height() : targetDiam;
+      float fitScale = std::clamp(std::min(fitW, fitH), 0.05f * scale, 48.0f * scale);
+      Drawable::translateAll(portrait, -bounds.center());
+      Vec4B tint = (cand.isHostile || cand.reachable) ? Vec4B::filled(255) : Vec4B(195, 210, 218, 225);
+      for (auto& drawable : portrait)
+        m_guiContext->drawDrawable(drawable, med.center, fitScale, tint);
+    } else {
+      m_guiContext->setTextStyle(m_config->textStyle);
+      m_guiContext->setFontSize(7, unitScale);
+      m_guiContext->setFontColor(cand.isHostile ? Vec4B(245, 110, 110, 245) : Vec4B(140, 235, 245, 245));
+      m_guiContext->renderText(cand.isHostile ? "!" : "E", TextPositioning(med.center, HorizontalAnchor::HMidAnchor, VerticalAnchor::VMidAnchor));
+      m_guiContext->clearTextStyle();
+    }
+
+    Vec4B badgeFill = cand.isSelected
+        ? Vec4B(92, 72, 22, 238)
+        : (cand.isHostile ? Vec4B(48, 20, 24, 228) : (cand.reachable ? Vec4B(20, 56, 66, 232) : Vec4B(26, 32, 38, 215)));
+    Vec4B badgeBorder = cand.isSelected
+        ? Vec4B(255, 218, 86, 250)
+        : (cand.isHostile ? Vec4B(220, 82, 86, 235) : (cand.reachable ? Vec4B(94, 228, 238, 240) : Vec4B(115, 138, 150, 205)));
+    Vec4B badgeTextCol = cand.isSelected
+        ? Vec4B(255, 238, 158, 255)
+        : (cand.isHostile ? Vec4B(255, 210, 210, 250) : (cand.reachable ? Vec4B(205, 252, 255, 250) : Vec4B(185, 202, 210, 225)));
+
+    drawRoundedRect(m_guiContext, med.badgeRect, 2.2f * unitScale, badgeFill, badgeBorder, 1.0f * unitScale);
+    m_guiContext->setTextStyle(m_config->textStyle);
+    m_guiContext->setFontSize(5, unitScale);
+    m_guiContext->setFontColor(badgeTextCol);
+    m_guiContext->renderText(cand.isHostile ? "LOCK" : "E", TextPositioning(med.badgeRect.center(), HorizontalAnchor::HMidAnchor, VerticalAnchor::VMidAnchor));
+    m_guiContext->clearTextStyle();
+  }
+}
+
+void MainInterface::drawFittedItemIcon(ItemPtr const& item, Vec2F const& center, float maxDrawSize, bool secondaryIcon, Vec4B tint, bool drawBorder) {
+  if (!item)
+    return;
+  float scale = interfaceScale();
+  if (drawBorder) {
+    String border = rarityBorder(item->instanceValue("rarityBorder", RarityNames.getRight(item->rarity())).toString());
+    Vec2F borderTexSize = Vec2F(m_guiContext->textureSize(border));
+    float borderScale = std::min((maxDrawSize + 2.0f * scale) / std::max(1.0f, borderTexSize[0]),
+        (maxDrawSize + 2.0f * scale) / std::max(1.0f, borderTexSize[1]));
+    m_guiContext->drawQuad(border, center - borderTexSize * (borderScale * 0.5f), borderScale, tint);
+  }
+
+  List<Drawable> iconDrawables = secondaryIcon ? item->secondaryDrawables().value(item->iconDrawables()) : item->iconDrawables();
+  RectF bounds = Drawable::boundBoxAll(iconDrawables, true);
+  float iconScale = scale;
+  if (!bounds.isNull() && bounds.width() > 0.001f && bounds.height() > 0.001f) {
+    float fit = std::min(maxDrawSize / bounds.width(), maxDrawSize / bounds.height());
+    iconScale = std::min(scale * 1.1f, fit);
+    Drawable::translateAll(iconDrawables, -bounds.center());
+  }
+  for (auto& drawable : iconDrawables)
+    m_guiContext->drawDrawable(drawable, center, iconScale, tint);
+}
+
+bool MainInterface::buildingModeBadgeVisible() const {
+  return !m_disableHud
+      && m_buildingHudVisible
+      && !windowsOpen()
+      && !escapeDialogOpen()
+      && !m_actionWheelActive
+      && !m_mmWheelActive
+      && !(m_chat && m_chat->hasFocus());
+}
+
+RectF MainInterface::buildingModeBadgeRect() const {
+  float scale = interfaceScale();
+  Vec2F size(62.0f * scale, 15.0f * scale);
+  Vec2F center(windowWidth() * 0.5f, windowHeight() - (m_mobilePaused ? 68.0f : 48.0f) * scale);
+  return RectF::withCenter(center, size);
+}
+
+void MainInterface::renderBuildingModeBadge() {
+  if (!buildingModeBadgeVisible())
+    return;
+
+  float scale = interfaceScale();
+  RectF rect = buildingModeBadgeRect();
+  bool bg = m_buildPlaceBackground;
+  Vec4B fill = bg ? Vec4B(56, 40, 16, 222) : Vec4B(14, 40, 50, 222);
+  Vec4B border = bg ? Vec4B(245, 185, 72, 245) : Vec4B(90, 215, 245, 245);
+  Vec4B textCol = bg ? Vec4B(255, 214, 120, 255) : Vec4B(150, 242, 255, 255);
+  if (m_buildBadgePointerDown)
+    fill = bg ? Vec4B(92, 66, 24, 236) : Vec4B(24, 70, 86, 236);
+  drawRoundedRect(m_guiContext, rect, rect.height() * 0.45f, fill, border, 1.2f * scale);
+
+  m_guiContext->setTextStyle(m_config->textStyle);
+  m_guiContext->setFontSize(6, scale);
+  m_guiContext->setFontColor(textCol);
+  m_guiContext->renderText(bg ? "BUILD: BG" : "BUILD: FG",
+      TextPositioning(rect.center(), HorizontalAnchor::HMidAnchor, VerticalAnchor::VMidAnchor));
+  m_guiContext->clearTextStyle();
+}
+
+List<MainInterface::MmWheelItem> MainInterface::mmWheelItems() const {
+  List<MmWheelItem> items;
+  auto player = m_client->mainPlayer();
+  auto inv = player ? player->inventory() : PlayerInventoryPtr();
+  auto essential = [&](EssentialItem e) -> ItemPtr {
+    return inv ? inv->essentialItem(e) : ItemPtr();
+  };
+
+  ItemPtr beamAxe = essential(EssentialItem::BeamAxe);
+  ItemPtr wireTool = essential(EssentialItem::WireTool);
+  ItemPtr paintTool = essential(EssentialItem::PaintTool);
+  ItemPtr inspectionTool = essential(EssentialItem::InspectionTool);
+
+  items.append(MmWheelItem{"Dig", EssentialItem::BeamAxe, false, beamAxe, {}, (bool)beamAxe});
+  items.append(MmWheelItem{"Wire", EssentialItem::WireTool, false, wireTool, {}, (bool)wireTool});
+  items.append(MmWheelItem{"Paint", EssentialItem::PaintTool, false, paintTool, {}, (bool)paintTool});
+  items.append(MmWheelItem{"Scan", EssentialItem::InspectionTool, false, inspectionTool, {}, (bool)inspectionTool});
+  items.append(MmWheelItem{"Upgrade", {}, true, {}, beamAxe ? m_config->mmUpgradeImage : m_config->mmUpgradeImageDisabled, (bool)beamAxe});
+  return items;
+}
+
+void MainInterface::mmWheelMetrics(Vec2F& center, float& outerRadius, float& innerRadius) const {
+  float scale = interfaceScale();
+  float w = (float)windowWidth();
+  float h = (float)windowHeight();
+  float shortSide = std::max(1.0f, std::min(w, h));
+  outerRadius = std::clamp(shortSide * 0.145f, 56.0f * scale, 92.0f * scale);
+  innerRadius = outerRadius * 0.44f;
+
+  float edge = outerRadius + 14.0f * scale;
+  center = Vec2F(m_mmWheelAnchorNorm[0] * w, (1.0f - m_mmWheelAnchorNorm[1]) * h);
+  center[0] = w >= edge * 2.0f ? std::clamp(center[0], edge, w - edge) : w * 0.5f;
+  center[1] = h >= edge * 2.0f ? std::clamp(center[1], edge, h - edge) : h * 0.5f;
+}
+
+Maybe<size_t> MainInterface::mmWheelSectorAt(Vec2F const& offset, float outerRadius, float innerRadius, size_t count) const {
+  if (count == 0)
+    return {};
+  float dist = offset.magnitude();
+  if (dist < innerRadius * 0.92f || dist > outerRadius * 1.2f)
+    return {};
+
+  float step = Constants::pi * 2.0f / (float)count;
+  float wheelAngle = Constants::pi / 2.0f - std::atan2(offset[1], offset[0]);
+  while (wheelAngle < 0.0f)
+    wheelAngle += Constants::pi * 2.0f;
+  while (wheelAngle >= Constants::pi * 2.0f)
+    wheelAngle -= Constants::pi * 2.0f;
+  return (size_t)std::floor((wheelAngle + step / 2.0f) / step) % count;
+}
+
+bool MainInterface::mmWheelHolsterAvailable() const {
+  auto player = m_client->mainPlayer();
+  if (!player)
+    return false;
+  return player->inventory()->selectedActionBarLocation().is<EssentialItem>();
+}
+
+void MainInterface::activateMmWheelSector(size_t index) {
+  auto items = mmWheelItems();
+  if (index >= items.size() || !items[index].enabled)
+    return;
+  auto player = m_client->mainPlayer();
+  if (!player)
+    return;
+
+  auto const& item = items[index];
+  if (item.upgrade) {
+    if (player->inventory()->essentialItem(EssentialItem::BeamAxe))
+      m_paneManager.toggleRegisteredPane(MainInterfacePanes::MmUpgrade);
+  } else if (item.essential) {
+    player->inventory()->selectActionBarLocation(SelectedActionBarLocation(*item.essential));
+  }
+}
+
+void MainInterface::activateMmWheelHub() {
+  // Hub = "Holster": put the manipulator away and restore the last weapon /
+  // custom bar slot. When no tool is held the hub simply cancels.
+  if (!mmWheelHolsterAvailable())
+    return;
+  auto player = m_client->mainPlayer();
+  CustomBarIndex restore = m_lastCustomBarIndex.value(0);
+  player->inventory()->selectActionBarLocation(SelectedActionBarLocation(restore));
+}
+
+void MainInterface::renderManipulatorWheel() {
+  if (!m_mmWheelActive || m_disableHud)
+    return;
+
+  auto items = mmWheelItems();
+  if (items.empty())
+    return;
+
+  float scale = interfaceScale();
+  Vec2F center;
+  float outerRadius = 0.0f;
+  float innerRadius = 0.0f;
+  mmWheelMetrics(center, outerRadius, innerRadius);
+  float step = Constants::pi * 2.0f / (float)items.size();
+  float gap = std::min(0.04f, step * 0.16f);
+
+  Vec4B brass(214, 182, 108, 230);
+  Vec4B brassDim(196, 168, 106, 120);
+  Vec4B teal(82, 214, 200, 225);
+  Vec4B tealDim(64, 150, 146, 140);
+
+  // Backdrop disc + astrolabe rings
+  drawCircleFilled(m_guiContext, center, outerRadius + 9.0f * scale, Vec4B(8, 16, 18, 150), 48);
+  drawArcLines(m_guiContext, center, outerRadius + 8.0f * scale, 0.0f, Constants::pi * 2.0f, brass, 1.3f * scale, 56);
+  drawArcLines(m_guiContext, center, outerRadius + 3.5f * scale, 0.0f, Constants::pi * 2.0f, tealDim, 0.9f * scale, 56);
+  drawArcLines(m_guiContext, center, (innerRadius + outerRadius) * 0.5f, 0.0f, Constants::pi * 2.0f, brassDim, 0.8f * scale, 40);
+  for (int t = 0; t < 20; ++t) {
+    float tickAngle = Constants::pi * 2.0f * (float)t / 20.0f;
+    Vec2F dir(std::cos(tickAngle), std::sin(tickAngle));
+    float tickLen = (t % 5 == 0) ? 4.5f * scale : 2.2f * scale;
+    m_guiContext->drawLine(center + dir * (outerRadius + 8.0f * scale - tickLen),
+        center + dir * (outerRadius + 8.0f * scale), brass, 1.0f * scale);
+  }
+
+  auto point = [&](float angle, float radius) {
+    return center + Vec2F(std::cos(angle), std::sin(angle)) * radius;
+  };
+
+  for (size_t i = 0; i < items.size(); ++i) {
+    bool selected = m_mmWheelSelection && *m_mmWheelSelection == i;
+    bool enabled = items[i].enabled;
+
+    Vec4B fill = selected ? Vec4B(70, 190, 178, enabled ? 225 : 120)
+        : enabled ? Vec4B(18, 44, 48, 215)
+        : Vec4B(28, 30, 32, 160);
+    Vec4B line = selected ? Vec4B(236, 252, 240, 250)
+        : enabled ? teal
+        : Vec4B(84, 92, 94, 170);
+
+    float mid = Constants::pi / 2.0f - (float)i * step;
+    float start = mid - step / 2.0f + gap;
+    float end = mid + step / 2.0f - gap;
+    int slices = std::max(4, (int)std::ceil(std::abs(end - start) / 0.16f));
+    List<tuple<Vec2F, Vec2F, Vec2F>> triangles;
+    PolyF outline;
+
+    Vec2F previousInner = point(start, innerRadius);
+    Vec2F previousOuter = point(start, outerRadius);
+    outline.add(previousOuter);
+    for (int s = 1; s <= slices; ++s) {
+      float angle = start + (end - start) * (float)s / slices;
+      Vec2F currentInner = point(angle, innerRadius);
+      Vec2F currentOuter = point(angle, outerRadius);
+      triangles.append({previousInner, previousOuter, currentOuter});
+      triangles.append({previousInner, currentOuter, currentInner});
+      outline.add(currentOuter);
+      previousInner = currentInner;
+      previousOuter = currentOuter;
+    }
+    for (int s = slices; s >= 0; --s) {
+      float angle = start + (end - start) * (float)s / slices;
+      outline.add(point(angle, innerRadius));
+    }
+    m_guiContext->drawTriangles(triangles, fill);
+    m_guiContext->drawPolyLines(outline, line, selected ? 2.0f * scale : 1.1f * scale);
+
+    float band = outerRadius - innerRadius;
+    float iconSize = std::max(8.0f * scale, band * 0.52f);
+    Vec2F iconCenter = point(mid, innerRadius + band * 0.56f);
+    Vec4B tint = enabled ? Vec4B::filled(255) : Vec4B(150, 150, 150, 140);
+    if (items[i].item) {
+      drawFittedItemIcon(items[i].item, iconCenter, iconSize, false, tint, false);
+    } else if (!items[i].icon.empty()) {
+      Vec2F texSize = Vec2F(m_guiContext->textureSize(items[i].icon));
+      float fit = std::min(iconSize / std::max(1.0f, texSize[0]), iconSize / std::max(1.0f, texSize[1]));
+      m_guiContext->drawQuad(items[i].icon, iconCenter - texSize * (fit * 0.5f), fit, tint);
+    }
+
+    m_guiContext->setTextStyle(m_config->textStyle);
+    m_guiContext->setFontSize(5, scale);
+    m_guiContext->setFontColor(selected ? Vec4B(255, 252, 236, 255)
+        : enabled ? Vec4B(214, 236, 230, 240) : Vec4B(140, 146, 148, 170));
+    m_guiContext->renderText(items[i].label, TextPositioning(
+        point(mid, innerRadius + band * 0.56f) + Vec2F(0.0f, -iconSize * 0.5f - 1.0f * scale),
+        HorizontalAnchor::HMidAnchor, VerticalAnchor::TopAnchor));
+    m_guiContext->clearTextStyle();
+  }
+
+  // Center hub: "Holster" (restores the last weapon slot) or "Cancel".
+  bool holster = mmWheelHolsterAvailable();
+  bool hubHovered = !m_mmWheelSelection;
+  float hubRadius = std::max(10.0f * scale, innerRadius - 3.0f * scale);
+  drawCircleFilled(m_guiContext, center, hubRadius, holster ? Vec4B(40, 32, 14, 232) : Vec4B(16, 22, 24, 228), 32);
+  drawArcLines(m_guiContext, center, hubRadius, 0.0f, Constants::pi * 2.0f, holster ? brass : tealDim, (hubHovered ? 1.6f : 1.1f) * scale, 36);
+
+  String label = holster ? "Holster" : "Cancel";
+  if (m_mmWheelSelection && *m_mmWheelSelection < items.size())
+    label = items[*m_mmWheelSelection].label;
+
+  m_guiContext->setTextStyle(m_config->textStyle);
+  m_guiContext->setFontSize(6, scale);
+  m_guiContext->setFontColor(m_mmWheelSelection ? Vec4B(236, 252, 244, 255)
+      : holster ? Vec4B(255, 226, 140, 255) : Vec4B(184, 198, 196, 235));
+  m_guiContext->renderText(label, TextPositioning(center, HorizontalAnchor::HMidAnchor, VerticalAnchor::VMidAnchor));
+  m_guiContext->clearTextStyle();
+}
+
 void MainInterface::renderActionWheel() {
   if (!m_actionWheelActive)
     return;
@@ -1649,25 +2773,45 @@ void MainInterface::renderActionWheel() {
     return;
 
   Vec2F screenSize(windowWidth(), windowHeight());
-  Vec2F center = screenSize / 2.0f;
-  float shortSide = std::max(1.0f, std::min(screenSize[0], screenSize[1]));
+  Vec2F center;
+  float outerRadius = 0.0f;
+  float innerRadius = 0.0f;
+  actionWheelMetrics(center, outerRadius, innerRadius);
   float scale = interfaceScale();
-  float outerRadius = std::clamp(shortSide * 0.18f, 68.0f * scale, 118.0f * scale);
-  float innerRadius = outerRadius * 0.50f;
   float step = Constants::pi * 2.0f / items.size();
   float gap = std::min(0.035f, step * 0.18f);
 
-  m_guiContext->drawQuad(RectF::withSize(Vec2F(), screenSize), Vec4B(0, 0, 0, 96));
+  m_guiContext->drawQuad(RectF::withSize(Vec2F(), screenSize), Vec4B(0, 0, 0, 108));
+
+  // Astrolabe outer & mid concentric decoration rings
+  drawArcLines(m_guiContext, center, outerRadius + 5.5f * scale, 0.0f, Constants::pi * 2.0f, Vec4B(212, 178, 102, 175), 1.3f * scale, 56);
+  drawArcLines(m_guiContext, center, outerRadius + 2.0f * scale, 0.0f, Constants::pi * 2.0f, Vec4B(136, 154, 166, 125), 0.9f * scale, 56);
+  drawArcLines(m_guiContext, center, (innerRadius + outerRadius) * 0.5f, 0.0f, Constants::pi * 2.0f, Vec4B(196, 172, 114, 80), 0.9f * scale, 48);
+  for (int t = 0; t < 12; ++t) {
+    float tickAngle = Constants::pi * 2.0f * (float)t / 12.0f;
+    Vec2F dir(std::cos(tickAngle), std::sin(tickAngle));
+    m_guiContext->drawLine(center + dir * (outerRadius + 2.0f * scale),
+        center + dir * (outerRadius + 5.5f * scale), Vec4B(218, 188, 114, 185), 1.0f * scale);
+  }
 
   for (size_t i = 0; i < items.size(); ++i) {
     bool selected = m_actionWheelSelection && *m_actionWheelSelection == i;
     bool enabled = items[i].enabled;
-    Vec4B fill = selected ? Vec4B(210, 224, 230, enabled ? 215 : 130)
-        : enabled ? Vec4B(54, 60, 60, 205)
-        : Vec4B(40, 40, 40, 145);
-    Vec4B line = selected ? Vec4B(255, 255, 235, 245)
-        : enabled ? Vec4B(144, 154, 154, 220)
-        : Vec4B(95, 95, 95, 170);
+    bool isCraftingPrimary = !items[i].inventoryLocation && items[i].action == ActionWheelAction::Crafting;
+
+    Vec4B fill;
+    Vec4B line;
+    if (isCraftingPrimary) {
+      fill = selected ? Vec4B(235, 198, 92, 228) : Vec4B(76, 62, 34, 212);
+      line = selected ? Vec4B(255, 240, 165, 250) : Vec4B(216, 180, 88, 232);
+    } else {
+      fill = selected ? Vec4B(196, 220, 232, enabled ? 215 : 130)
+          : enabled ? Vec4B(44, 52, 58, 208)
+          : Vec4B(36, 36, 40, 145);
+      line = selected ? Vec4B(248, 252, 242, 245)
+          : enabled ? Vec4B(134, 152, 160, 220)
+          : Vec4B(92, 92, 96, 170);
+    }
 
     float mid = Constants::pi / 2.0f - (float)i * step;
     float start = mid - step / 2.0f + gap;
@@ -1677,7 +2821,7 @@ void MainInterface::renderActionWheel() {
     PolyF outline;
 
     auto point = [&](float angle, float radius) {
-      return center + Vec2F(std::cos(angle), -std::sin(angle)) * radius;
+      return center + Vec2F(std::cos(angle), std::sin(angle)) * radius;
     };
 
     Vec2F previousInner = point(start, innerRadius);
@@ -1729,7 +2873,7 @@ void MainInterface::renderActionWheel() {
         if (item->count() > 1 && !secondaryIcon) {
           m_guiContext->setFontSize(5, scale);
           m_guiContext->setFontColor(enabled ? Vec4B(245, 245, 238, 255) : Vec4B(180, 180, 180, 160));
-          m_guiContext->renderText(actionWheelShortCount(item->count()), TextPositioning(cellRect.max() + Vec2F(-1.0f, 1.0f) * scale, HorizontalAnchor::RightAnchor, VerticalAnchor::BottomAnchor));
+          m_guiContext->renderText(actionWheelShortCount(item->count()), TextPositioning(Vec2F(cellRect.xMax() - 1.0f * scale, cellRect.yMin() + 1.0f * scale), HorizontalAnchor::RightAnchor, VerticalAnchor::BottomAnchor));
         }
       };
 
@@ -1748,8 +2892,23 @@ void MainInterface::renderActionWheel() {
       Vec2F iconSize = Vec2F(m_guiContext->textureSize(items[i].icon)) * iconScale;
       Vec2F iconPos = point(mid, (innerRadius + outerRadius) * 0.5f) - iconSize / 2.0f;
       m_guiContext->drawQuad(items[i].icon, iconPos, iconScale, enabled ? Vec4B::filled(255) : Vec4B(170, 170, 170, 155));
+    } else if (items[i].action == ActionWheelAction::EscapeMenu) {
+      float iconScale = std::clamp(scale * 0.95f * items[i].iconScale, 1.0f, 2.8f);
+      Vec2F iconCenter = point(mid, (innerRadius + outerRadius) * 0.5f);
+      float barW = 11.0f * iconScale;
+      float barH = 1.8f * iconScale;
+      float barStep = 3.6f * iconScale;
+      Vec4B col = enabled ? Vec4B(236, 242, 246, 245) : Vec4B(170, 170, 170, 155);
+      for (int r = -1; r <= 1; ++r) {
+        m_guiContext->drawQuad(RectF::withCenter(iconCenter + Vec2F(0.0f, (float)r * barStep), Vec2F(barW, barH)), col);
+      }
     }
   }
+
+  // Astrolabe inner hub ring & disc
+  float hubRadius = std::max(12.0f * scale, innerRadius - 3.5f * scale);
+  drawCircleFilled(m_guiContext, center, hubRadius, Vec4B(16, 20, 24, 218), 32);
+  drawArcLines(m_guiContext, center, hubRadius, 0.0f, Constants::pi * 2.0f, Vec4B(212, 178, 102, 200), 1.3f * scale, 36);
 
   String label = "Cancel";
   if (m_actionWheelSelection && *m_actionWheelSelection < items.size())
@@ -1757,15 +2916,14 @@ void MainInterface::renderActionWheel() {
 
   m_guiContext->setTextStyle(m_config->textStyle);
   m_guiContext->setFontSize(6);
-  m_guiContext->setFontColor(m_actionWheelSelection ? Vec4B(245, 245, 230, 255) : Vec4B(180, 184, 176, 230));
+  m_guiContext->setFontColor(m_actionWheelSelection ? Vec4B(250, 244, 215, 255) : Vec4B(180, 186, 180, 232));
 
   RectF textBounds = m_guiContext->determineTextSize(label, TextPositioning(center, HorizontalAnchor::HMidAnchor, VerticalAnchor::VMidAnchor));
   Vec2F labelSize(
       std::max(54.0f * scale, textBounds.width() + 12.0f * scale),
       std::max(14.0f * scale, textBounds.height() + 6.0f * scale));
   RectF labelRect = RectF::withCenter(center, labelSize);
-  m_guiContext->drawQuad(labelRect, Vec4B(22, 24, 24, 230));
-  m_guiContext->drawPolyLines(PolyF(labelRect), Vec4B(238, 238, 226, 235), 1.0f * scale);
+  drawRoundedRect(m_guiContext, labelRect, 3.0f * scale, Vec4B(20, 24, 28, 232), Vec4B(226, 210, 152, 230), 1.0f * scale);
   m_guiContext->renderText(label, TextPositioning(center, HorizontalAnchor::HMidAnchor, VerticalAnchor::VMidAnchor));
   m_guiContext->clearTextStyle();
 }
@@ -1983,6 +3141,9 @@ bool MainInterface::overButton(PolyI const& buttonPoly, Vec2F const& mousePos) c
 }
 
 bool MainInterface::overlayClick(Vec2F const& mousePos, MouseButton) {
+  if (m_hideTopRightMainBar)
+    return false;
+
   PolyF mainBarPoly = (PolyF)m_config->mainBarPoly;
   Vec2F barPos = mainBarPosition();
   mainBarPoly.translate(barPos);
@@ -2044,7 +3205,9 @@ bool MainInterface::overlayClick(Vec2F const& mousePos, MouseButton) {
 
 bool MainInterface::handleActionWheelEvent(ActionWheelEvent const& event) {
   if (event.open) {
+    closeMmWheel();
     m_actionWheelActive = true;
+    m_actionWheelPointerDown = false;
     m_actionWheelType = event.type;
     m_actionWheelSelection = {};
   }
@@ -2057,10 +3220,12 @@ bool MainInterface::handleActionWheelEvent(ActionWheelEvent const& event) {
   if (event.confirm) {
     activateActionWheelSelection();
     m_actionWheelActive = false;
+    m_actionWheelPointerDown = false;
     m_actionWheelType = ActionWheelType::Actions;
     m_actionWheelSelection = {};
   } else if (event.cancel) {
     m_actionWheelActive = false;
+    m_actionWheelPointerDown = false;
     m_actionWheelType = ActionWheelType::Actions;
     m_actionWheelSelection = {};
   }
@@ -2084,15 +3249,15 @@ bool MainInterface::handleDirectionalAimEvent(DirectionalAimEvent const& event) 
 List<MainInterface::ActionWheelItem> MainInterface::actionWheelItems() const {
   List<ActionWheelItem> items;
 
-  items.append({ActionWheelAction::Inventory, {}, "Inventory", m_inventoryWindow->containsNewItems() ? m_config->inventoryImageGlow : m_config->inventoryImage, {}, {}, true});
   items.append({ActionWheelAction::Crafting, {}, "Crafting", m_config->craftImage, {}, {}, true});
-  items.append({ActionWheelAction::Codex, {}, "Codex", m_config->codexImage, {}, {}, true});
-  items.append({ActionWheelAction::QuestLog, {}, "Quests", m_config->questLogImage, {}, {}, true});
-  items.append({ActionWheelAction::Collections, {}, "Collections", m_config->collectionsImage, {}, {}, true});
-  items.append({ActionWheelAction::Chat, {}, "Chat", "/interface/osbm/chaticon.png", {}, {}, true});
+  items.append({ActionWheelAction::Inventory, {}, "Inventory", m_inventoryWindow->containsNewItems() ? m_config->inventoryImageGlow : m_config->inventoryImage, {}, {}, true});
 
   bool hasMatterManipulator = (bool)m_client->mainPlayer()->inventory()->essentialItem(EssentialItem::BeamAxe);
   items.append({ActionWheelAction::MatterManipulator, {}, "Matter Manipulator", hasMatterManipulator ? m_config->mmUpgradeImage : m_config->mmUpgradeImageDisabled, {}, {}, hasMatterManipulator});
+
+  items.append({ActionWheelAction::QuestLog, {}, "Quests", m_config->questLogImage, {}, {}, true});
+  items.append({ActionWheelAction::Codex, {}, "Codex", m_config->codexImage, {}, {}, true});
+  items.append({ActionWheelAction::Collections, {}, "Collections", m_config->collectionsImage, {}, {}, true});
 
   String swapHotbarImage = m_client->mainPlayer()->inventory()->customBarGroup() != 0
       ? "/interface/actionbar/swapcustombartwo.png"
@@ -2106,6 +3271,8 @@ List<MainInterface::ActionWheelItem> MainInterface::actionWheelItems() const {
 
   if (m_client->canBeamDown())
     items.append({ActionWheelAction::BeamDown, {}, "Beam Down", m_config->beamDownImage, {}, {}, true});
+
+  items.append({ActionWheelAction::EscapeMenu, {}, "Game Menu", {}, {}, {}, true});
 
   return items;
 }
@@ -2221,6 +3388,9 @@ void MainInterface::activateActionWheelAction(ActionWheelAction action) {
     case ActionWheelAction::BeamDown:
       if (m_client->canBeamDown())
         warpToOrbitedWorld();
+      break;
+    case ActionWheelAction::EscapeMenu:
+      m_paneManager.toggleRegisteredPane(MainInterfacePanes::EscapeDialog);
       break;
   }
 }
