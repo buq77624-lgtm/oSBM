@@ -45,6 +45,7 @@ extern "C" void StarIosBridge_launchTrace(char const* msg);
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -184,20 +185,150 @@ extern float ServerGlobalTimestep;
 std::atomic_bool g_mobileGameplayActive{false};
 std::atomic_bool g_mobileInterfaceObstructed{false};
 std::atomic_uint g_mobileHotbarGroup{0};
+std::atomic_int g_mobileHotbarSlot{-1};
 std::atomic_bool g_mobileFacingLeft{false};
+std::atomic_bool g_mobileAutoAimEnabled{false};
+std::atomic_bool g_mobileAutoAimRuntimeActive{false};
+std::atomic<float> g_mobileAutoAimRange{16.0f};
+std::atomic_bool g_mobileHideTopRightHud{true};
+std::atomic_bool g_mobileHapticsEnabled{true};
+std::atomic<float> g_mobileHapticStrength{1.25f};
 std::atomic_int g_mobileHudVisibilityRequest{0};
+std::mutex g_mobileCombatStateMutex;
+MobileCombatState g_mobileCombatState;
+std::mutex g_mobileCursorSnapMutex;
+bool g_mobileCursorSnapPending = false;
+Vec2F g_mobileCursorSnapGamePos{};
+struct MobileTargetWheelPlacement {
+  bool enabled = true;
+  Vec2F normPos{0.76f, 0.15f};
+  float size = 1.0f;
+  bool vertical = false;
+};
+std::mutex g_mobileTargetWheelMutex;
+MobileTargetWheelPlacement g_mobileTargetWheelPlacement;
+std::mutex g_mobileCallbackMutex;
+std::function<bool(Vec2F const&)> g_mobileHudHitTestCallback;
+std::function<bool(Vec2F const&)> g_mobileInteractTapCallback;
+std::function<void()> g_mobilePauseToggleCallback;
+std::function<void(bool, bool, bool, Vec2F const&, Vec2F const&)> g_mobileManipulatorWheelCallback;
+std::mutex g_mobileLaunchConfigWriteMutex;
+
+void syncMobileTouchBridgeState(MobileTouchConfig const& touch) {
+  g_mobileAutoAimEnabled.store(touch.autoAimAssist, std::memory_order_relaxed);
+  g_mobileAutoAimRuntimeActive.store(touch.autoAimAssist, std::memory_order_relaxed);
+  g_mobileAutoAimRange.store(touch.autoAimRange, std::memory_order_relaxed);
+  g_mobileHideTopRightHud.store(touch.hideTopRightHud, std::memory_order_relaxed);
+  g_mobileHapticsEnabled.store(touch.hapticsEnabled, std::memory_order_relaxed);
+  g_mobileHapticStrength.store(touch.hapticStrength, std::memory_order_relaxed);
+}
+
+void syncMobileTouchElementsBridgeState(std::vector<MobileTouchElement> const& elements) {
+  MobileTargetWheelPlacement placement;
+  for (auto const& element : elements) {
+    if (element.kind == MobileTouchElementKind::TargetWheel || element.id == "targetWheel") {
+      placement.enabled = element.enabled;
+      placement.normPos = element.position;
+      placement.size = std::clamp(element.size, 0.45f, 2.4f);
+      placement.vertical = element.vertical;
+      break;
+    }
+  }
+  std::lock_guard<std::mutex> lock(g_mobileTargetWheelMutex);
+  g_mobileTargetWheelPlacement = placement;
+}
+
 int takeMobileHudVisibilityRequest() { return g_mobileHudVisibilityRequest.exchange(0, std::memory_order_relaxed); }
 void setMobileGameplayActive(bool active) {
   g_mobileGameplayActive.store(active, std::memory_order_relaxed);
   if (!active) {
     g_mobileInterfaceObstructed.store(false, std::memory_order_relaxed);
+    g_mobileHotbarSlot.store(-1, std::memory_order_relaxed);
     g_mobileHudVisibilityRequest.store(0, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lock(g_mobileCombatStateMutex);
+      g_mobileCombatState = MobileCombatState{};
+    }
+    {
+      std::lock_guard<std::mutex> lock(g_mobileCursorSnapMutex);
+      g_mobileCursorSnapPending = false;
+      g_mobileCursorSnapGamePos = {};
+    }
+    {
+      std::lock_guard<std::mutex> lock(g_mobileCallbackMutex);
+      g_mobileHudHitTestCallback = {};
+      g_mobileInteractTapCallback = {};
+      g_mobilePauseToggleCallback = {};
+      g_mobileManipulatorWheelCallback = {};
+    }
   }
 }
-void setMobileInterfaceState(bool obstructed, unsigned hotbarGroup, bool facingLeft) {
+void setMobileInterfaceState(bool obstructed, unsigned hotbarGroup, int hotbarSlot, bool facingLeft) {
   g_mobileInterfaceObstructed.store(obstructed, std::memory_order_relaxed);
   g_mobileHotbarGroup.store(hotbarGroup, std::memory_order_relaxed);
+  g_mobileHotbarSlot.store(hotbarSlot, std::memory_order_relaxed);
   g_mobileFacingLeft.store(facingLeft, std::memory_order_relaxed);
+}
+void setMobileCombatState(bool inWorld, Vec2F playerScreenPos, bool hasLockTarget, Vec2F targetScreenPos,
+    bool targetInAutoAttackRange, bool hasInteractTarget, Vec2F interactScreenPos,
+    bool manualAimBlocked, bool combatItemEquipped, bool chargeWeaponEquipped,
+    bool buildingItemEquipped, bool buildPlaceBackground, bool manualTargetLocked) {
+  std::lock_guard<std::mutex> lock(g_mobileCombatStateMutex);
+  g_mobileCombatState = MobileCombatState{
+    inWorld, playerScreenPos, hasLockTarget, targetScreenPos, targetInAutoAttackRange,
+    hasInteractTarget, interactScreenPos, manualAimBlocked, combatItemEquipped, chargeWeaponEquipped,
+    buildingItemEquipped, buildPlaceBackground, manualTargetLocked
+  };
+}
+void setMobileHudHitTestCallback(std::function<bool(Vec2F const&)> cb) {
+  std::lock_guard<std::mutex> lock(g_mobileCallbackMutex);
+  g_mobileHudHitTestCallback = std::move(cb);
+}
+void setMobileInteractTapCallback(std::function<bool(Vec2F const&)> cb) {
+  std::lock_guard<std::mutex> lock(g_mobileCallbackMutex);
+  g_mobileInteractTapCallback = std::move(cb);
+}
+void setMobilePauseToggleCallback(std::function<void()> cb) {
+  std::lock_guard<std::mutex> lock(g_mobileCallbackMutex);
+  g_mobilePauseToggleCallback = std::move(cb);
+}
+void setMobileManipulatorWheelCallback(std::function<void(bool, bool, bool, Vec2F const&, Vec2F const&)> cb) {
+  std::lock_guard<std::mutex> lock(g_mobileCallbackMutex);
+  g_mobileManipulatorWheelCallback = std::move(cb);
+}
+bool mobileAutoAimEnabled() { return g_mobileAutoAimRuntimeActive.load(std::memory_order_relaxed); }
+float mobileAutoAimRange() { return g_mobileAutoAimRange.load(std::memory_order_relaxed); }
+bool mobileHideTopRightHud() { return g_mobileHideTopRightHud.load(std::memory_order_relaxed); }
+void getMobileTargetWheelPlacement(bool& enabled, Vec2F& normPos, float& size, bool& vertical) {
+  std::lock_guard<std::mutex> lock(g_mobileTargetWheelMutex);
+  enabled = g_mobileTargetWheelPlacement.enabled;
+  normPos = g_mobileTargetWheelPlacement.normPos;
+  size = g_mobileTargetWheelPlacement.size;
+  vertical = g_mobileTargetWheelPlacement.vertical;
+}
+void requestMobileCursorSnap(Vec2F const& gameCanvasPos) {
+  std::lock_guard<std::mutex> lock(g_mobileCursorSnapMutex);
+  g_mobileCursorSnapPending = true;
+  g_mobileCursorSnapGamePos = gameCanvasPos;
+}
+void triggerMobileHaptic(int durationMs, int amplitude) {
+  if (!g_mobileHapticsEnabled.load(std::memory_order_relaxed) || durationMs <= 0 || amplitude <= 0)
+    return;
+  static std::atomic<int64_t> s_lastBridgeHapticMs{0};
+  int64_t now = Time::monotonicMilliseconds();
+  int64_t prev = s_lastBridgeHapticMs.load(std::memory_order_relaxed);
+  if (now - prev < 16)
+    return;
+  s_lastBridgeHapticMs.store(now, std::memory_order_relaxed);
+  float strength = std::clamp(g_mobileHapticStrength.load(std::memory_order_relaxed), 0.2f, 3.0f);
+  int scaledMs = std::clamp((int)std::lround((float)durationMs * std::clamp(0.70f + 0.45f * strength, 0.55f, 2.1f)), 8, 280);
+  int scaledAmp = std::clamp((int)std::lround((float)amplitude * strength), 1, 255);
+#ifdef STAR_SYSTEM_ANDROID
+  AndroidFileAccessBridge::triggerHaptic(scaledMs, scaledAmp);
+#else
+  _unused(scaledMs);
+  _unused(scaledAmp);
+#endif
 }
 
 String getMobileStartupStatus();
@@ -218,7 +349,9 @@ namespace {
 int defaultAssetCacheMB() {
 #if defined(STAR_SYSTEM_SWITCH)
   return 128;
-#elif defined(STAR_SYSTEM_ANDROID) || defined(STAR_SYSTEM_IOS)
+#elif defined(STAR_SYSTEM_ANDROID)
+  return 384;
+#elif defined(STAR_SYSTEM_IOS)
   return 128;
 #else
   return 0;
@@ -231,10 +364,28 @@ int defaultAssetCacheMB() {
 int maxAssetCacheMB() {
 #if defined(STAR_SYSTEM_SWITCH)
   return 128;
-#elif defined(STAR_SYSTEM_ANDROID) || defined(STAR_SYSTEM_IOS)
+#elif defined(STAR_SYSTEM_ANDROID)
+  return 1024;
+#elif defined(STAR_SYSTEM_IOS)
   return 512;
 #else
   return 0;
+#endif
+}
+
+bool defaultCompiledModCache() {
+#if defined(STAR_SYSTEM_SWITCH)
+  return false;
+#else
+  return true;
+#endif
+}
+
+bool defaultKeepStartupCacheInRam() {
+#if defined(STAR_SYSTEM_SWITCH) || defined(STAR_SYSTEM_IOS)
+  return false;
+#else
+  return true;
 #endif
 }
 
@@ -243,6 +394,12 @@ struct LauncherModEntry {
   String path;
   bool isDirectory = false;
   bool isPackedPak = false;
+};
+
+struct LauncherModProfile {
+  String id;
+  String name;
+  StringSet disabledMods;
 };
 
 struct LauncherUiConfig {
@@ -299,14 +456,18 @@ struct LauncherState {
   bool uiSettingsOpen = false;
   bool osbmTweaksEnabled = true;
   MobileTouchConfig touchConfig;
+  MobileTouchLayout touchLayout = MobileTouchLayout::Revamped;
   std::vector<MobileTouchElement> legacyTouchElements;
   std::vector<MobileTouchElement> revampedTouchElements;
+  std::vector<MobileTouchElement> tabletTouchElements;
   std::vector<MobileTouchElement> touchElements;
   MobileGamepadConfig gamepadConfig;
   std::vector<MobileGamepadBinding> gamepadBindings;
   bool touchManagerOpen = false;
   bool gamepadManagerOpen = false;
   bool touchPreviewOpen = false;
+  bool touchPreviewDockBottom = false;
+  bool touchPreviewEditExpanded = false;
   int selectedTouchElement = 0;
   String touchLabelBufferElementId;
   char touchLabelBuffer[64] = {};
@@ -327,6 +488,13 @@ struct LauncherState {
   bool modShowUnpackedFolders = true;
   char modSearchBuffer[256] = {};
   List<LauncherModEntry> modEntries;
+  List<LauncherModProfile> modProfiles;
+  String activeModProfileId = "default";
+  bool modProfileCreatePopup = false;
+  bool modProfileCreateEmpty = false;
+  bool modProfileRenamePopup = false;
+  bool modProfileDeletePopup = false;
+  char modProfileNameBuffer[128] = {};
   String pendingDeletePath;
   String pendingDeleteName;
   bool pendingDeleteIsDirectory = false;
@@ -999,8 +1167,42 @@ private:
         alpha);
   }
 
+  float launcherDensityScale() const {
+#ifdef STAR_SYSTEM_ANDROID
+    float shortSidePx = (float)std::min(m_windowSize[0], m_windowSize[1]);
+    float fromResolution = shortSidePx > 0.0f ? (shortSidePx / 760.0f) : 1.0f;
+    float fromDisplay = m_displayScale > 1.05f ? m_displayScale : fromResolution;
+    float maxForShortSide = shortSidePx > 0.0f ? std::max(1.0f, shortSidePx / 520.0f) : 2.5f;
+    return std::clamp(std::min(fromDisplay, maxForShortSide), 1.0f, 3.0f);
+#else
+    return 1.0f;
+#endif
+  }
+
   float launcherUiScale() const {
     return std::clamp(m_launcherUiConfig.scale, 0.75f, 1.75f);
+  }
+
+  float launcherEffectiveUiScale() const {
+    return launcherUiScale() * launcherDensityScale();
+  }
+
+  float launcherControlItemWidth() const {
+    float avail = ImGui::GetContentRegionAvail().x;
+    return std::max(120.0f, std::min(avail * 0.54f, 440.0f * launcherEffectiveUiScale()));
+  }
+
+  void renderLauncherSectionHeader(String const& title) const {
+    ImGui::Dummy(ImVec2(0.0f, 8.0f * launcherEffectiveUiScale()));
+    ImGui::TextColored(launcherColorScaled(m_launcherUiConfig.accentColor, 1.25f, 1.0f), "%s", title.utf8Ptr());
+    ImGui::Separator();
+  }
+
+  void renderLauncherHint(String const& text) const {
+    ImVec4 disabledColor = ImGui::GetStyle().Colors[ImGuiCol_TextDisabled];
+    ImGui::PushStyleColor(ImGuiCol_Text, disabledColor);
+    ImGui::TextWrapped("%s", text.utf8Ptr());
+    ImGui::PopStyleColor();
   }
 
   void applyLauncherUiStyle() {
@@ -1009,13 +1211,20 @@ private:
 
     ImGui::StyleColorsDark();
 
-    float scale = launcherUiScale();
+    float scale = launcherEffectiveUiScale();
     auto& style = ImGui::GetStyle();
-    style.TouchExtraPadding = ImVec2(12.0f * scale, 12.0f * scale);
+    style.TouchExtraPadding = ImVec2(8.0f * scale, 8.0f * scale);
     style.WindowPadding = ImVec2(18.0f * scale, 16.0f * scale);
-    style.FramePadding = ImVec2(15.0f * scale, 10.0f * scale);
-    style.ItemSpacing = ImVec2(14.0f * scale, 12.0f * scale);
-    style.ScrollbarSize = 28.0f * scale;
+    style.FramePadding = ImVec2(14.0f * scale, 9.0f * scale);
+    style.ItemSpacing = ImVec2(12.0f * scale, 10.0f * scale);
+    style.ScrollbarSize = 24.0f * scale;
+    style.WindowRounding = 8.0f * scale;
+    style.ChildRounding = 6.0f * scale;
+    style.FrameRounding = 6.0f * scale;
+    style.PopupRounding = 6.0f * scale;
+    style.ScrollbarRounding = 6.0f * scale;
+    style.GrabRounding = 6.0f * scale;
+    style.GrabMinSize = 18.0f * scale;
 
     auto& colors = style.Colors;
     auto const& accent = m_launcherUiConfig.accentColor;
@@ -1114,6 +1323,163 @@ private:
     state.modListDirty = false;
   }
 
+  String modCacheDirectoryPath() const {
+    return File::relativeTo(m_storageRoot, "mod_cache");
+  }
+
+  static String sanitizeModProfileId(String const& raw) {
+    String out;
+    for (char c : raw.utf8()) {
+      if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')
+        out.push_back((char)std::tolower((unsigned char)c));
+      else if (c == ' ')
+        out.push_back('_');
+    }
+    if (out.empty())
+      out = "pack";
+    if (out.size() > 40)
+      out = out.substr(0, 40);
+    return out;
+  }
+
+  String modProfileCacheFilePath(String const& profileId) const {
+    return File::relativeTo(modCacheDirectoryPath(), strf("profile_{}.sbmcache", sanitizeModProfileId(profileId)));
+  }
+
+  uint64_t modProfileCacheSizeBytes(String const& profileId) const {
+    String path = modProfileCacheFilePath(profileId);
+    if (!File::isFile(path))
+      return 0;
+    try {
+      StreamOffset sz = File::fileSize(path);
+      return sz > 0 ? (uint64_t)sz : 0;
+    } catch (...) {
+      return 0;
+    }
+  }
+
+  uint64_t totalModCacheBytes() const {
+    String dir = modCacheDirectoryPath();
+    if (!File::isDirectory(dir))
+      return 0;
+    uint64_t total = 0;
+    try {
+      for (auto const& entry : File::dirList(dir)) {
+        if (entry.second)
+          continue;
+        if (entry.first.endsWith(".sbmcache", String::CaseInsensitive) || entry.first.endsWith(".sbmcache.tmp", String::CaseInsensitive)) {
+          StreamOffset sz = File::fileSize(File::relativeTo(dir, entry.first));
+          if (sz > 0)
+            total += (uint64_t)sz;
+        }
+      }
+    } catch (...) {
+    }
+    return total;
+  }
+
+  void clearModProfileCache(String const& profileId) const {
+    String path = modProfileCacheFilePath(profileId);
+    try {
+      if (File::isFile(path))
+        File::remove(path);
+      if (File::isFile(path + ".tmp"))
+        File::remove(path + ".tmp");
+    } catch (std::exception const& e) {
+      Logger::warn("Failed to clear mod cache '{}': {}", path, e.what());
+    }
+  }
+
+  void clearAllModCaches() const {
+    String dir = modCacheDirectoryPath();
+    if (!File::isDirectory(dir))
+      return;
+    try {
+      for (auto const& entry : File::dirList(dir)) {
+        if (entry.second)
+          continue;
+        if (entry.first.endsWith(".sbmcache", String::CaseInsensitive) || entry.first.endsWith(".sbmcache.tmp", String::CaseInsensitive))
+          File::remove(File::relativeTo(dir, entry.first));
+      }
+    } catch (std::exception const& e) {
+      Logger::warn("Failed to clear all mod caches: {}", e.what());
+    }
+  }
+
+  static String formatCacheSizeMB(uint64_t bytes) {
+    double mb = (double)bytes / (1024.0 * 1024.0);
+    if (mb < 0.1 && bytes > 0)
+      return "<0.1 MB";
+    return strf("{:.1f} MB", mb);
+  }
+
+  void ensureValidModProfiles(LauncherState& state) const {
+    if (state.modProfiles.empty()) {
+      LauncherModProfile def;
+      def.id = "default";
+      def.name = launcherText("modManager.defaultPackName", "Default Pack");
+      state.modProfiles.append(std::move(def));
+    }
+    bool foundActive = false;
+    for (auto const& p : state.modProfiles) {
+      if (p.id == state.activeModProfileId) {
+        foundActive = true;
+        break;
+      }
+    }
+    if (!foundActive)
+      state.activeModProfileId = state.modProfiles.first().id;
+  }
+
+  LauncherModProfile& activeModProfile(LauncherState& state) const {
+    ensureValidModProfiles(state);
+    for (auto& p : state.modProfiles) {
+      if (p.id == state.activeModProfileId)
+        return p;
+    }
+    return state.modProfiles.first();
+  }
+
+  LauncherModProfile const& activeModProfileConst(LauncherState const& state) const {
+    for (auto const& p : state.modProfiles) {
+      if (p.id == state.activeModProfileId)
+        return p;
+    }
+    if (!state.modProfiles.empty())
+      return state.modProfiles.first();
+    static LauncherModProfile const emptyFallback{"default", "Default Pack", {}};
+    return emptyFallback;
+  }
+
+  static String createUniqueModProfileId(LauncherState const& state, String const& desiredName) {
+    String base = sanitizeModProfileId(desiredName);
+    auto exists = [&](String const& candidate) {
+      for (auto const& p : state.modProfiles) {
+        if (p.id == candidate)
+          return true;
+      }
+      return false;
+    };
+    if (!exists(base))
+      return base;
+    for (int i = 2; i < 10000; ++i) {
+      String candidate = strf("{}_{}", base, i);
+      if (!exists(candidate))
+        return candidate;
+    }
+    return strf("{}_{}", base, (uint64_t)Time::monotonicMilliseconds());
+  }
+
+  size_t countEnabledMods(LauncherState const& state) const {
+    auto const& profile = activeModProfileConst(state);
+    size_t count = 0;
+    for (auto const& mod : state.modEntries) {
+      if (!profile.disabledMods.contains(mod.displayName))
+        count++;
+    }
+    return count;
+  }
+
 #if !defined(STAR_SYSTEM_ANDROID) && !defined(STAR_SYSTEM_IOS) && !defined(STAR_SYSTEM_SWITCH)
   // Desktop bundled-assets root. Prefers an assets/ folder sitting right next
   // to the executable (the flat layout the packaged builds ship, and what a
@@ -1206,6 +1572,7 @@ private:
       for (auto const& pair : loadLauncherLangFile(localePath).pairs())
         m_launcherTranslations[pair.first] = pair.second;
     }
+    setLauncherStaticTranslations(m_launcherTranslations);
   }
 
   String launcherText(String const& key, String const& fallback = {}) const {
@@ -1283,6 +1650,10 @@ private:
   void loadLauncherFont(ImGuiIO& io) {
     io.Fonts->Clear();
 
+    float density = launcherDensityScale();
+    m_launcherFontBasePx = std::round(std::clamp(18.0f * density, 18.0f, 40.0f));
+    m_launcherAtlasDensity = density;
+
     String fontPath;
     if (!m_launcherFontPath.empty() && File::isFile(m_launcherFontPath)) {
       fontPath = m_launcherFontPath;
@@ -1300,11 +1671,19 @@ private:
       m_launcherFontData = File::readFile(fontPath);
       ImFontConfig config{};
       config.FontDataOwnedByAtlas = false;
-      io.Fonts->AddFontFromMemoryTTF(m_launcherFontData.ptr(), (int)m_launcherFontData.size(), 18.0f, &config);
+      io.Fonts->AddFontFromMemoryTTF(m_launcherFontData.ptr(), (int)m_launcherFontData.size(), m_launcherFontBasePx, &config);
     }
 
     if (io.Fonts->Fonts.empty())
       io.Fonts->AddFontDefault();
+
+    ImFontGlyphRangesBuilder builder;
+    builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+    for (auto const& pair : m_launcherTranslations)
+      builder.AddText(pair.second.utf8Ptr());
+    builder.AddText("简体中文开关启用禁用设置触控板摇杆瞄准星阈值偏移遮挡悬浮拖拽帧率内存渲染屏幕轮廓陀螺仪扳机拇指虚拟浏览聊天轴编辑按钮平板预设灵敏加速交互图集上限逻辑模拟便携");
+    m_launcherGlyphRanges.clear();
+    builder.BuildRanges(&m_launcherGlyphRanges);
 
     m_launcherFallbackFontData.clear();
     for (auto const& candidate : launcherCjkFontCandidates()) {
@@ -1316,8 +1695,8 @@ private:
       ImFontConfig config{};
       config.FontDataOwnedByAtlas = false;
       config.MergeMode = true;
-      if (io.Fonts->AddFontFromMemoryTTF(fontData.ptr(), (int)fontData.size(), 18.0f, &config, io.Fonts->GetGlyphRangesChineseSimplifiedCommon())) {
-        androidLogInfo("Loaded launcher CJK fallback font: %s", candidate.utf8Ptr());
+      if (io.Fonts->AddFontFromMemoryTTF(fontData.ptr(), (int)fontData.size(), m_launcherFontBasePx, &config, m_launcherGlyphRanges.Data)) {
+        androidLogInfo("Loaded launcher CJK fallback font: %s (px=%.1f, density=%.2f)", candidate.utf8Ptr(), m_launcherFontBasePx, density);
         break;
       }
       m_launcherFallbackFontData.pop_back();
@@ -1362,6 +1741,8 @@ private:
     if (int cap = maxAssetCacheMB())
       m_perfAssetCacheMB = std::min(m_perfAssetCacheMB, cap);
     m_perfSmallTextureAtlas = config.queryBool("performance.smallTextureAtlas", false);
+    m_perfCompiledModCache = config.queryBool("performance.compiledModCache", defaultCompiledModCache());
+    m_perfKeepStartupCacheInRam = config.queryBool("performance.keepStartupCacheInRam", defaultKeepStartupCacheInRam());
     m_fullscreenRender = config.queryBool("display.fullscreenRender", false);
 #ifdef STAR_SYSTEM_SWITCH
     // The Switch panel is fixed 60Hz: rendering past it can't be displayed
@@ -1376,8 +1757,10 @@ private:
     String savedLocale = config.queryString("launcherUi.locale", SystemLocaleMarker);
     state.locale = savedLocale.empty() || savedLocale == SystemLocaleMarker ? String(SystemLocaleMarker) : normalizeLauncherLocale(savedLocale);
     state.systemLocale = loadPreferredLauncherLocale();
+    String prevLocale = m_launcherLocale;
     reloadLauncherLocalization(state.locale);
-    reloadLauncherFontAtlas();
+    if (m_launcherLocale != prevLocale || std::abs(launcherDensityScale() - m_launcherAtlasDensity) > 0.01f)
+      reloadLauncherFontAtlas();
     m_launcherUiConfig = state.uiConfig;
     applyLauncherUiStyle();
     refreshImGuiScale();
@@ -1455,6 +1838,14 @@ private:
         config.query("touch.directTouchSingleAction", jsonFromTouchAction(state.touchConfig.directTouchSingleAction)), state.touchConfig.directTouchSingleAction);
     state.touchConfig.directTouchTwoFingerAction = touchActionFromJson(
         config.query("touch.directTouchTwoFingerAction", jsonFromTouchAction(state.touchConfig.directTouchTwoFingerAction)), state.touchConfig.directTouchTwoFingerAction);
+    state.touchConfig.touchpadSensitivity = config.queryFloat("touch.touchpadSensitivity", 1.0f);
+    state.touchConfig.touchpadAcceleration = config.queryFloat("touch.touchpadAcceleration", 0.0f);
+    state.touchConfig.touchpadRightZoneOnly = config.queryBool("touch.touchpadRightZoneOnly", false);
+    state.touchConfig.touchCursorOffsetY = config.queryFloat("touch.touchCursorOffsetY", 0.0f);
+    state.touchConfig.enhancedAimReticle = config.queryBool("touch.enhancedAimReticle", false);
+    state.touchConfig.floatingJoysticks = config.queryBool("touch.floatingJoysticks", false);
+    state.touchConfig.aimStickAutoFireThreshold = config.queryFloat("touch.aimStickAutoFireThreshold", 0.0f);
+    state.touchConfig.directionalAimRadiusScale = config.queryFloat("touch.directionalAimRadiusScale", 1.0f);
     state.touchConfig.joystickAimCursorEnabled = config.queryBool("touch.joystickAimCursorEnabled", true);
     state.touchConfig.gyroEnabled = config.queryBool("touch.gyroEnabled", false);
     if (!platformGyroAvailable())
@@ -1467,12 +1858,66 @@ private:
     state.touchConfig.gyroInvertX = config.queryBool("touch.gyroInvertX", false);
     state.touchConfig.gyroInvertY = config.queryBool("touch.gyroInvertY", false);
     state.osbmTweaksEnabled = config.queryBool("osbmTweaksEnabled", true);
-    state.touchConfig.revamped = config.queryString("touch.layout", "revamped") != "legacy";
+
+    state.modProfiles.clear();
+    if (auto profilesJson = config.optQueryArray("mods.profiles")) {
+      StringSet seenIds;
+      for (auto const& entry : *profilesJson) {
+        if (!entry.isType(Json::Type::Object))
+          continue;
+        String id = sanitizeModProfileId(entry.getString("id", ""));
+        String name = entry.getString("name", "").trim();
+        if (name.empty())
+          name = id;
+        if (seenIds.contains(id))
+          continue;
+        seenIds.add(id);
+        LauncherModProfile profile;
+        profile.id = std::move(id);
+        profile.name = std::move(name);
+        if (auto disabled = entry.optArray("disabledMods")) {
+          for (auto const& d : *disabled) {
+            if (d.isType(Json::Type::String))
+              profile.disabledMods.add(d.toString());
+          }
+        }
+        state.modProfiles.append(std::move(profile));
+      }
+    }
+    state.activeModProfileId = config.queryString("mods.activeProfileId", "default");
+    ensureValidModProfiles(state);
+    state.touchLayout = touchLayoutFromName(config.queryString("touch.layout", "revamped"));
+    syncTouchLayout(state.touchConfig, state.touchLayout);
+    bool tabletDefaults = (state.touchLayout == MobileTouchLayout::Tablet);
+    bool modernDefaults = (state.touchLayout != MobileTouchLayout::Legacy);
+    state.touchConfig.tapToInteract = config.queryBool("touch.tapToInteract", tabletDefaults);
+    bool autoAimMigrated = config.queryBool("touch.autoAimMigratedV2", false);
+    state.touchConfig.autoAimAssist = autoAimMigrated
+        ? config.queryBool("touch.autoAimAssist", modernDefaults)
+        : modernDefaults;
+    state.touchConfig.autoAimRange = config.queryFloat("touch.autoAimRange", 16.0f);
+    state.touchConfig.autoTurnWithMovement = config.queryBool("touch.autoTurnWithMovement", tabletDefaults);
+    state.touchConfig.autoAttackOnLock = config.queryBool("touch.autoAttackOnLock", tabletDefaults);
+    state.touchConfig.pauseOnInventory = false;
+    bool hideTopRightDefault = (state.touchLayout != MobileTouchLayout::Legacy);
+    bool hideTopRightMigrated = config.queryBool("touch.hideTopRightMigratedV2", false);
+    state.touchConfig.hideTopRightHud = hideTopRightMigrated
+        ? config.queryBool("touch.hideTopRightHud", hideTopRightDefault)
+        : hideTopRightDefault;
+    state.touchConfig.hapticsEnabled = config.queryBool("touch.hapticsEnabled", true);
+    bool hapticMigrated = config.queryBool("touch.hapticStrengthMigratedV2", false);
+    state.touchConfig.hapticStrength = std::clamp(
+        hapticMigrated ? config.queryFloat("touch.hapticStrength", 1.25f) : std::max(1.25f, config.queryFloat("touch.hapticStrength", 1.25f)),
+        0.25f, 3.0f);
+    syncMobileTouchBridgeState(state.touchConfig);
     state.legacyTouchElements = touchElementsFromConfig(JsonObject{{"touch", JsonObject{
       {"layout", "legacy"}, {"elements", config.query("touch.elements", JsonArray{})}}}});
     state.revampedTouchElements = touchElementsFromConfig(JsonObject{{"touch", JsonObject{
       {"layout", "revamped"}, {"revampedElements", config.query("touch.revampedElements", JsonArray{})}}}});
-    state.touchElements = state.touchConfig.revamped ? state.revampedTouchElements : state.legacyTouchElements;
+    state.tabletTouchElements = touchElementsFromConfig(JsonObject{{"touch", JsonObject{
+      {"layout", "tablet"}, {"tabletElements", config.query("touch.tabletElements", JsonArray{})}}}});
+    state.touchElements = activeLayoutElements(state);
+    syncMobileTouchElementsBridgeState(state.touchElements);
     state.gamepadConfig = gamepadConfigFromConfig(config);
     // touchConfig is the single source of truth for this setting -- see
     // MobileTouchConfig::joystickAimCursorEnabled.
@@ -1512,6 +1957,10 @@ private:
       {launcherText("touchActionChoice.scrollUp", "Scroll Up"), wheelAction(true)},
       {launcherText("touchActionChoice.scrollDown", "Scroll Down"), wheelAction(false)},
       {launcherText("touchActionChoice.gyroToggle", "Gyro Toggle"), gyroToggleAction()},
+      {launcherText("touchActionChoice.autoAimToggle", "Toggle Auto-Aim"), autoAimToggleAction()},
+      {launcherText("touchAction.pauseToggle", "Pure Pause Toggle"), pauseToggleAction()},
+      {launcherText("touchAction.actionWheel", "Astrolabe Wheel"), actionWheelAction()},
+      {launcherText("touchAction.mmWheel", "Matter Manipulator Wheel"), manipulatorWheelAction()},
       {launcherText("touchActionChoice.noAction", "No Action"), noneAction()}
     };
   }
@@ -1519,7 +1968,6 @@ private:
   std::vector<pair<String, MobileTouchAction>> gamepadActionChoices() const {
     auto choices = touchActionChoices();
     choices.insert(choices.end() - 1, {launcherText("gamepadActionChoice.aimModeToggle", "Toggle Aim Mode"), gamepadAimModeToggleAction()});
-    choices.insert(choices.end() - 1, {launcherText("gamepadActionChoice.actionWheel", "Action Wheel"), actionWheelAction()});
     choices.insert(choices.end() - 1, {launcherText("gamepadActionChoice.inventoryWheel", "Inventory Wheel"), inventoryWheelAction()});
     choices.insert(choices.end() - 1, {launcherText("gamepadActionChoice.selectionUp", "Selection Up"), uiNavigationAction(UiNavigationDirection::Up)});
     choices.insert(choices.end() - 1, {launcherText("gamepadActionChoice.selectionDown", "Selection Down"), uiNavigationAction(UiNavigationDirection::Down)});
@@ -1591,7 +2039,7 @@ private:
   }
 
   void beginLauncherContentArea(char const* id, ImVec2 displaySize, bool compact = false) const {
-    float scale = launcherUiScale();
+    float scale = launcherEffectiveUiScale();
     float edgePadding = (compact ? 6.0f : 10.0f) * scale;
     ImVec4 safe = launcherSafeAreaInImguiUnits(displaySize);
 
@@ -1609,9 +2057,9 @@ private:
       max.y = std::min(max.y, displaySize.y - safe.w - edgePadding);
 
     if (max.x <= min.x)
-      max.x = min.x + std::max(80.0f, ImGui::GetContentRegionAvail().x);
+      max.x = min.x + std::max(80.0f * scale, ImGui::GetContentRegionAvail().x);
     if (max.y <= min.y)
-      max.y = min.y + std::max(80.0f, ImGui::GetContentRegionAvail().y);
+      max.y = min.y + std::max(80.0f * scale, ImGui::GetContentRegionAvail().y);
 
     ImGui::SetCursorScreenPos(min);
     ImGui::BeginChild(id, ImVec2(max.x - min.x, max.y - min.y), false, ImGuiWindowFlags_NoScrollbar);
@@ -1950,8 +2398,8 @@ private:
         reservedFooterHeight += ImGui::GetStyle().ItemSpacing.y;
     }
 
-    float height = std::max(80.0f, ImGui::GetContentRegionAvail().y - reservedFooterHeight);
-    ImGui::BeginChild(id, ImVec2(0.0f, height), false, ImGuiWindowFlags_NoScrollbar);
+    float height = std::max(80.0f * launcherEffectiveUiScale(), ImGui::GetContentRegionAvail().y - reservedFooterHeight);
+    ImGui::BeginChild(id, ImVec2(0.0f, height), false);
   }
 
   // Human-readable name for a single key, reused for macro chips.
@@ -2002,7 +2450,8 @@ private:
   // keys play as an ordered sequence or a held chord.
   void renderMacroEditorModal(LauncherState& state, MobileTouchAction& action, String const& bufferId) {
     ImVec2 display = ImGui::GetIO().DisplaySize;
-    ImGui::SetNextWindowSize(ImVec2(std::min(display.x * 0.94f, 760.0f), std::min(display.y * 0.90f, 640.0f)), ImGuiCond_Appearing);
+    float uiScale = launcherEffectiveUiScale();
+    ImGui::SetNextWindowSize(ImVec2(std::min(display.x * 0.94f, 760.0f * uiScale), std::min(display.y * 0.90f, 640.0f * uiScale)), ImGuiCond_Appearing);
     if (!ImGui::BeginPopupModal(launcherText("macroEditor.title", "Macro Editor").utf8Ptr(), nullptr, ImGuiWindowFlags_NoCollapse))
       return;
 
@@ -2718,9 +3167,20 @@ private:
     if (!element.enabled)
       return;
 
+    float shortSide = std::min(canvasSize.x, canvasSize.y);
     float baseRadius = state.touchConfig.revamped
-        ? std::min(canvasSize.x, canvasSize.y) * (56.0f / 720.0f) * state.touchConfig.size
-        : std::min(canvasSize.x, canvasSize.y) * 0.075f * state.touchConfig.size;
+        ? shortSide * (56.0f / 720.0f) * state.touchConfig.size
+        : shortSide * 0.075f * state.touchConfig.size;
+    if (state.touchConfig.tabletMode) {
+      if (m_displayScale > 0.0f) {
+        float imguiToPhysical = m_windowSize[0] > 0 ? canvasSize.x / (float)m_windowSize[0] : 1.0f;
+        float cap = 48.0f * std::max(1.0f, m_displayScale) * imguiToPhysical * state.touchConfig.size;
+        float floorVal = shortSide * 0.048f * state.touchConfig.size;
+        baseRadius = std::clamp(baseRadius, std::min(floorVal, cap), cap);
+      } else {
+        baseRadius = std::min(baseRadius, 56.0f * 1.35f * state.touchConfig.size);
+      }
+    }
     float radius = baseRadius * std::clamp(element.size, 0.45f, 2.4f);
     ImVec2 center(canvasMin.x + element.position[0] * canvasSize.x, canvasMin.y + element.position[1] * canvasSize.y);
 
@@ -2740,9 +3200,25 @@ private:
         : contrastColor(0.31f, 0.63f, 1.0f);
     float thickness = std::max(1.0f, state.touchConfig.outlineThickness);
 
-    ImGui::SetCursorScreenPos(ImVec2(center.x - radius, center.y - radius));
+    float hitHalfW = radius;
+    float hitHalfH = radius;
+    if (element.kind == MobileTouchElementKind::HotbarSlider) {
+      float maxLen = element.vertical ? canvasSize.y * 0.36f : canvasSize.x * 0.30f;
+      float halfLen = std::clamp(radius * 2.55f, baseRadius * 0.9f, std::max(baseRadius * 0.9f, maxLen));
+      float halfThick = radius * 0.42f;
+      hitHalfW = element.vertical ? halfThick : halfLen;
+      hitHalfH = element.vertical ? halfLen : halfThick;
+    } else if (element.kind == MobileTouchElementKind::TargetWheel) {
+      float maxLen = element.vertical ? canvasSize.y * 0.28f : canvasSize.x * 0.24f;
+      float halfLen = std::clamp(radius * 1.75f, baseRadius * 0.85f, std::max(baseRadius * 0.85f, maxLen));
+      float halfThick = radius * 0.52f;
+      hitHalfW = element.vertical ? halfThick : halfLen;
+      hitHalfH = element.vertical ? halfLen : halfThick;
+    }
+
+    ImGui::SetCursorScreenPos(ImVec2(center.x - hitHalfW, center.y - hitHalfH));
     ImGui::PushID(element.id.utf8Ptr());
-    ImGui::InvisibleButton("##touchControl", ImVec2(radius * 2.0f, radius * 2.0f));
+    ImGui::InvisibleButton("##touchControl", ImVec2(hitHalfW * 2.0f, hitHalfH * 2.0f));
     if (ImGui::IsItemClicked())
       state.selectedTouchElement = index;
     if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
@@ -2751,6 +3227,66 @@ private:
       element.position[1] = std::clamp(element.position[1] + delta.y / std::max(1.0f, canvasSize.y), 0.03f, 0.97f);
     }
     ImGui::PopID();
+
+    if (element.kind == MobileTouchElementKind::HotbarSlider) {
+      draw->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+      ImVec2 p0(center.x - hitHalfW, center.y - hitHalfH);
+      ImVec2 p1(center.x + hitHalfW, center.y + hitHalfH);
+      float pillSpan = element.vertical ? std::max(1.0f, hitHalfW * 2.0f) : std::max(1.0f, hitHalfH * 2.0f);
+      float rounding = pillSpan * 0.36f;
+      draw->AddRectFilled(p0, p1, IM_COL32(14, 20, 30, (int)(200.0f * op)), rounding);
+      ImU32 border = index == state.selectedTouchElement
+          ? IM_COL32(138, 246, 255, 255)
+          : IM_COL32(226, 238, 250, (int)(210.0f * op));
+      draw->AddRect(p0, p1, border, rounding, 0, index == state.selectedTouchElement ? std::max(2.5f, thickness) : std::max(1.5f, thickness));
+      for (int slot = 0; slot < 6; ++slot) {
+        float t0 = (float)slot / 6.0f;
+        float t1 = (float)(slot + 1) / 6.0f;
+        ImVec2 s0 = element.vertical ? ImVec2(p0.x, p0.y + (p1.y - p0.y) * t0) : ImVec2(p0.x + (p1.x - p0.x) * t0, p0.y);
+        ImVec2 s1 = element.vertical ? ImVec2(p1.x, p0.y + (p1.y - p0.y) * t1) : ImVec2(p0.x + (p1.x - p0.x) * t1, p1.y);
+        if (slot > 0) {
+          if (element.vertical)
+            draw->AddLine(ImVec2(p0.x + 6.0f, s0.y), ImVec2(p1.x - 6.0f, s0.y), IM_COL32(190, 210, 230, (int)(90.0f * op)), 1.0f);
+          else
+            draw->AddLine(ImVec2(s0.x, p0.y + 6.0f), ImVec2(s0.x, p1.y - 6.0f), IM_COL32(190, 210, 230, (int)(90.0f * op)), 1.0f);
+        }
+        String slotText = strf("{}", slot + 1);
+        ImVec2 ts = ImGui::CalcTextSize(slotText.utf8Ptr());
+        labels.push_back({ImVec2((s0.x + s1.x - ts.x) * 0.5f, (s0.y + s1.y - ts.y) * 0.5f), std::move(slotText)});
+      }
+      draw->AddCallback(applyTouchPreviewContrastBlend, nullptr);
+      return;
+    }
+
+    if (element.kind == MobileTouchElementKind::TargetWheel) {
+      draw->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+      ImVec2 p0(center.x - hitHalfW, center.y - hitHalfH);
+      ImVec2 p1(center.x + hitHalfW, center.y + hitHalfH);
+      float pillSpan = element.vertical ? std::max(1.0f, hitHalfW * 2.0f) : std::max(1.0f, hitHalfH * 2.0f);
+      float rounding = pillSpan * 0.38f;
+      draw->AddRectFilled(p0, p1, IM_COL32(16, 22, 34, (int)(195.0f * op)), rounding);
+      ImU32 border = index == state.selectedTouchElement
+          ? IM_COL32(255, 222, 118, 255)
+          : IM_COL32(198, 218, 240, (int)(205.0f * op));
+      draw->AddRect(p0, p1, border, rounding, 0, index == state.selectedTouchElement ? std::max(2.5f, thickness) : std::max(1.5f, thickness));
+      float medR = pillSpan * 0.30f;
+      for (int m = 0; m < 4; ++m) {
+        float t = ((float)m + 0.5f) / 4.0f;
+        ImVec2 mc = element.vertical
+            ? ImVec2(center.x, p0.y + (p1.y - p0.y) * t)
+            : ImVec2(p0.x + (p1.x - p0.x) * t, center.y);
+        ImU32 ringCol = (m == 0)
+            ? IM_COL32(255, 214, 92, (int)(240.0f * op))
+            : (m == 3 ? IM_COL32(96, 226, 255, (int)(225.0f * op)) : IM_COL32(238, 92, 92, (int)(210.0f * op)));
+        draw->AddCircleFilled(mc, medR, IM_COL32(24, 30, 44, (int)(225.0f * op)), 20);
+        draw->AddCircle(mc, medR, ringCol, 20, m == 0 ? 2.2f : 1.6f);
+      }
+      String title = localizedTouchElementLabel(element);
+      ImVec2 ts = ImGui::CalcTextSize(title.utf8Ptr());
+      labels.push_back({ImVec2(center.x - ts.x * 0.5f, p1.y + 3.0f), std::move(title)});
+      draw->AddCallback(applyTouchPreviewContrastBlend, nullptr);
+      return;
+    }
 
     if (state.touchConfig.revamped && !element.sprite.empty()) {
       draw->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
@@ -2837,6 +3373,88 @@ private:
     }
   }
 
+  void renderTouchElementLabelInput(LauncherState& state, MobileTouchElement& element) {
+    if (state.touchLabelBufferElementId != element.id) {
+      state.touchLabelBufferElementId = element.id;
+      std::snprintf(state.touchLabelBuffer, sizeof(state.touchLabelBuffer), "%s", element.label.utf8Ptr());
+    }
+    if (ImGui::InputText(launcherText("touchManager.displayedText", "Displayed text").utf8Ptr(), state.touchLabelBuffer, sizeof(state.touchLabelBuffer)))
+      element.label = String(state.touchLabelBuffer).trim();
+  }
+
+  void renderDPadDirectionCombos(LauncherState& state, MobileTouchElement& element, String const& idPrefix) {
+    struct DirEntry {
+      char const* key;
+      char const* fallback;
+      MobileTouchAction* action;
+      char const* suffix;
+    } dirs[] = {
+      {"touchManager.directionUp", "Up", &element.upAction, ":up"},
+      {"touchManager.directionDown", "Down", &element.downAction, ":down"},
+      {"touchManager.directionLeft", "Left", &element.leftAction, ":left"},
+      {"touchManager.directionRight", "Right", &element.rightAction, ":right"}
+    };
+    for (auto const& d : dirs)
+      renderTouchActionCombo(state, launcherText(d.key, d.fallback).utf8Ptr(), *d.action, idPrefix + d.suffix);
+  }
+
+  void renderNewTouchButtonModal(LauncherState& state) {
+    float uiScale = launcherEffectiveUiScale();
+    if (!ImGui::BeginPopupModal(launcherText("touchManager.newButtonPopupTitle", "New Touch Button").utf8Ptr(), nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+      return;
+
+    auto choices = touchActionChoices();
+    if (state.newTouchActionIndex < 0 || state.newTouchActionIndex >= (int)choices.size())
+      state.newTouchActionIndex = 0;
+    if (ImGui::BeginCombo(launcherText("touchManager.interaction", "Interaction").utf8Ptr(), choices[state.newTouchActionIndex].first.utf8Ptr())) {
+      for (int i = 0; i < (int)choices.size(); ++i) {
+        bool selected = state.newTouchActionIndex == i;
+        if (ImGui::Selectable(choices[i].first.utf8Ptr(), selected))
+          state.newTouchActionIndex = i;
+        if (selected)
+          ImGui::SetItemDefaultFocus();
+      }
+      ImGui::EndCombo();
+    }
+    ImGui::SliderFloat(launcherText("touchManager.buttonSize", "Button size").utf8Ptr(), &state.newTouchButtonSize, 0.45f, 2.4f);
+    if (ImGui::Button(launcherText("common.create", "Create").utf8Ptr(), ImVec2(140.0f * uiScale, 0.0f))) {
+      auto action = choices[state.newTouchActionIndex].second;
+      int nextCustomIndex = (int)state.touchElements.size() + 1;
+      auto idExists = [&](String const& candidate) {
+        for (auto const& existing : state.touchElements) {
+          if (existing.id == candidate)
+            return true;
+        }
+        return false;
+      };
+      String newId = strf("custom{}", nextCustomIndex);
+      while (idExists(newId))
+        newId = strf("custom{}", ++nextCustomIndex);
+
+      MobileTouchElement element;
+      element.id = std::move(newId);
+      element.label = actionName(action);
+      element.kind = MobileTouchElementKind::Button;
+      element.enabled = true;
+      element.position = {0.50f, 0.50f};
+      element.size = state.newTouchButtonSize;
+      element.action = action;
+      element.sprite = "buttonempty";
+      state.touchElements.push_back(element);
+      state.selectedTouchElement = (int)state.touchElements.size() - 1;
+      state.touchLabelBufferElementId.clear();
+      state.touchPreviewOpen = true;
+      state.newTouchButtonPopup = false;
+      ImGui::CloseCurrentPopup();
+    }
+    sameLineIfNextFits(imguiButtonWidth(launcherText("common.cancel", "Cancel").utf8Ptr(), ImVec2(140.0f * uiScale, 0.0f)));
+    if (ImGui::Button(launcherText("common.cancel", "Cancel").utf8Ptr(), ImVec2(140.0f * uiScale, 0.0f))) {
+      state.newTouchButtonPopup = false;
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+
   void renderTouchPreview(LauncherState& state, ImVec2 displaySize) {
     ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
     ImGui::SetNextWindowSize(displaySize, ImGuiCond_Always);
@@ -2847,27 +3465,161 @@ private:
     ImVec2 min = ImGui::GetWindowPos();
     draw->AddRectFilled(min, ImVec2(min.x + displaySize.x, min.y + displaySize.y), IM_COL32(15, 18, 24, 235));
 
-    ImGui::SetCursorScreenPos(ImVec2(min.x + 16.0f, min.y + 16.0f));
+    float uiScale = launcherEffectiveUiScale();
+    float density = launcherDensityScale();
     auto const& style = ImGui::GetStyle();
-    bool selectedIsPerfCounter = state.selectedTouchElement >= 0 && state.selectedTouchElement < (int)state.touchElements.size()
+    bool hasSelected = state.selectedTouchElement >= 0 && state.selectedTouchElement < (int)state.touchElements.size();
+    bool selectedIsPerfCounter = hasSelected
         && state.touchElements[state.selectedTouchElement].kind == MobileTouchElementKind::PerformanceCounter;
-    float toolbarHeight = style.WindowPadding.y * 2.0f
-        + ImGui::GetTextLineHeightWithSpacing() * 2.0f
-        + ImGui::GetFrameHeightWithSpacing()
-        + ImGui::GetFrameHeight()
-        + (selectedIsPerfCounter ? ImGui::GetFrameHeightWithSpacing() : 0.0f);
-    ImGui::BeginChild("TouchPreviewToolbar", ImVec2(std::min(520.0f, displaySize.x - 32.0f), toolbarHeight), true);
+    bool selectedIsSlider = hasSelected
+        && state.touchElements[state.selectedTouchElement].kind == MobileTouchElementKind::HotbarSlider;
+    bool selectedIsTargetWheel = hasSelected
+        && state.touchElements[state.selectedTouchElement].kind == MobileTouchElementKind::TargetWheel;
+    bool canDeleteSelected = hasSelected && state.touchElements[state.selectedTouchElement].id.beginsWith("custom");
+
+    float toolbarWidth = std::min((state.touchPreviewEditExpanded && hasSelected ? 540.0f : 500.0f) * uiScale, displaySize.x - 32.0f * density);
+    String doneLabel = launcherText("common.done", "Done");
+    String dockToggleLabel = state.touchPreviewDockBottom
+        ? launcherText("touchPreview.dockTop", "Move toolbar to top")
+        : launcherText("touchPreview.dockBottom", "Move toolbar to bottom");
+    String addBtnLabel = launcherText("touchPreview.addButton", "Add Button");
+    String editPropsLabel = state.touchPreviewEditExpanded
+        ? launcherText("touchPreview.hideProperties", "Hide Properties")
+        : launcherText("touchPreview.editProperties", "Edit Properties");
+    String deleteBtnLabel = launcherText("touchPreview.deleteButton", "Delete");
+
+    float innerWidth = std::max(120.0f, toolbarWidth - style.WindowPadding.x * 2.0f);
+    std::vector<float> actionButtonWidths = {
+      imguiButtonWidth(doneLabel.utf8Ptr()),
+      imguiButtonWidth(dockToggleLabel.utf8Ptr()),
+      imguiButtonWidth(addBtnLabel.utf8Ptr())
+    };
+    if (hasSelected)
+      actionButtonWidths.push_back(imguiButtonWidth(editPropsLabel.utf8Ptr()));
+    if (canDeleteSelected)
+      actionButtonWidths.push_back(imguiButtonWidth(deleteBtnLabel.utf8Ptr()));
+
+    int actionRows = 1;
+    float rowCursorX = 0.0f;
+    for (size_t i = 0; i < actionButtonWidths.size(); ++i) {
+      float w = actionButtonWidths[i];
+      if (i > 0 && rowCursorX + style.ItemSpacing.x + w > innerWidth) {
+        ++actionRows;
+        rowCursorX = w;
+      } else {
+        rowCursorX += (i > 0 ? style.ItemSpacing.x : 0.0f) + w;
+      }
+    }
+
+    float neededHeight = style.WindowPadding.y * 2.0f
+        + ImGui::GetTextLineHeightWithSpacing()
+        + actionRows * ImGui::GetFrameHeightWithSpacing();
+    if (hasSelected) {
+      neededHeight += ImGui::GetTextLineHeightWithSpacing() + ImGui::GetFrameHeightWithSpacing();
+      if (selectedIsPerfCounter || ((selectedIsSlider || selectedIsTargetWheel) && !state.touchPreviewEditExpanded))
+        neededHeight += ImGui::GetFrameHeightWithSpacing();
+      if (state.touchPreviewEditExpanded) {
+        neededHeight += style.ItemSpacing.y * 2.0f + ImGui::GetFrameHeightWithSpacing();
+        auto kind = state.touchElements[state.selectedTouchElement].kind;
+        if (kind == MobileTouchElementKind::Button)
+          neededHeight += ImGui::GetFrameHeightWithSpacing() * 6.0f;
+        else if (kind == MobileTouchElementKind::DPad)
+          neededHeight += ImGui::GetFrameHeightWithSpacing() * 8.0f;
+        else if (kind == MobileTouchElementKind::AimJoystick)
+          neededHeight += ImGui::GetFrameHeightWithSpacing() * 2.0f;
+        else if (kind == MobileTouchElementKind::HotbarSlider || kind == MobileTouchElementKind::TargetWheel)
+          neededHeight += ImGui::GetFrameHeightWithSpacing() * 2.0f;
+      }
+    }
+    float maxToolbarHeight = std::max(140.0f * uiScale, displaySize.y * 0.48f);
+    float toolbarHeight = std::min(neededHeight, maxToolbarHeight);
+    bool toolbarNeedsScroll = neededHeight > maxToolbarHeight;
+
+    float toolbarX = min.x + (displaySize.x - toolbarWidth) * 0.5f;
+    float toolbarY = state.touchPreviewDockBottom
+        ? (min.y + displaySize.y - toolbarHeight - 16.0f * density)
+        : (min.y + 16.0f * density);
+    ImGui::SetCursorScreenPos(ImVec2(toolbarX, toolbarY));
+    ImGui::BeginChild("TouchPreviewToolbar", ImVec2(toolbarWidth, toolbarHeight), true,
+        toolbarNeedsScroll ? ImGuiWindowFlags_AlwaysVerticalScrollbar : ImGuiWindowFlags_None);
+    ImGui::PushItemWidth(std::min(launcherControlItemWidth(), toolbarWidth * 0.54f));
     ImGui::TextUnformatted(launcherText("touchPreview.title", "Touch Layout Preview").utf8Ptr());
-    if (state.selectedTouchElement >= 0 && state.selectedTouchElement < (int)state.touchElements.size()) {
+
+    bool openNewButtonModal = false;
+    if (ImGui::Button(doneLabel.utf8Ptr())) {
+      state.touchPreviewOpen = false;
+      persistLauncherState(state);
+    }
+    sameLineIfNextFits(imguiButtonWidth(dockToggleLabel.utf8Ptr()));
+    if (ImGui::Button(dockToggleLabel.utf8Ptr()))
+      state.touchPreviewDockBottom = !state.touchPreviewDockBottom;
+    sameLineIfNextFits(imguiButtonWidth(addBtnLabel.utf8Ptr()));
+    if (ImGui::Button(addBtnLabel.utf8Ptr())) {
+      state.newTouchButtonPopup = true;
+      state.newTouchActionIndex = 0;
+      state.newTouchButtonSize = 1.0f;
+      openNewButtonModal = true;
+    }
+    if (hasSelected) {
+      sameLineIfNextFits(imguiButtonWidth(editPropsLabel.utf8Ptr()));
+      if (ImGui::Button(editPropsLabel.utf8Ptr()))
+        state.touchPreviewEditExpanded = !state.touchPreviewEditExpanded;
+      if (canDeleteSelected) {
+        sameLineIfNextFits(imguiButtonWidth(deleteBtnLabel.utf8Ptr()));
+        if (ImGui::Button(deleteBtnLabel.utf8Ptr())) {
+          state.touchElements.erase(state.touchElements.begin() + state.selectedTouchElement);
+          state.selectedTouchElement = -1;
+          state.touchLabelBufferElementId.clear();
+          state.touchPreviewEditExpanded = false;
+          state.lastStatus = launcherText("touchManager.hotkeyRemoved", "Removed custom button.");
+          hasSelected = false;
+        }
+      }
+    }
+
+    if (hasSelected) {
       auto& selected = state.touchElements[state.selectedTouchElement];
-      ImGui::Text("%s: %s", launcherText("touchPreview.selectedLabel", "Selected").utf8Ptr(), selected.label.utf8Ptr());
+      ImGui::PushID(selected.id.utf8Ptr());
+      String selectedLabel = localizedTouchElementLabel(selected);
+      ImGui::Text("%s: %s", launcherText("touchPreview.selectedLabel", "Selected").utf8Ptr(), selectedLabel.utf8Ptr());
       ImGui::SliderFloat(launcherText("touchPreview.selectedSize", "Selected size").utf8Ptr(), &selected.size, 0.45f, 2.4f);
       if (selected.kind == MobileTouchElementKind::PerformanceCounter)
         perfCounterModeCombo(selected.perfCounterMode);
+      else if (selected.kind == MobileTouchElementKind::HotbarSlider && !state.touchPreviewEditExpanded)
+        ImGui::Checkbox(launcherText("touchPreview.verticalSlider", "Vertical slider").utf8Ptr(), &selected.vertical);
+      else if (selected.kind == MobileTouchElementKind::TargetWheel && !state.touchPreviewEditExpanded)
+        ImGui::Checkbox(launcherText("touchPreview.verticalLayout", "Vertical layout").utf8Ptr(), &selected.vertical);
+
+      if (state.touchPreviewEditExpanded) {
+        ImGui::Separator();
+        ImGui::Checkbox(launcherText("touchPreview.enabled", "Enabled").utf8Ptr(), &selected.enabled);
+        if (selected.kind == MobileTouchElementKind::Button) {
+          renderTouchElementLabelInput(state, selected);
+          renderTouchActionCombo(state, launcherText("touchManager.interaction", "Interaction").utf8Ptr(), selected.action, selected.id + ":preview:action");
+          renderTouchPressModeCombo(selected);
+          ImGui::Checkbox(launcherText("touchManager.dragToAim", "Drag button to aim").utf8Ptr(), &selected.dragToAim);
+          ImGui::Checkbox(launcherText("touchPreview.hideWhenWindowsOpen", "Hide when windows open").utf8Ptr(), &selected.hideWhenWindowsOpen);
+        } else if (selected.kind == MobileTouchElementKind::DPad) {
+          renderDPadDirectionCombos(state, selected, selected.id + ":preview");
+        } else if (selected.kind == MobileTouchElementKind::AimJoystick) {
+          ImGui::SliderFloat(launcherText("touchManager.aimSensitivity", "Aim sensitivity").utf8Ptr(), &selected.aimSensitivity, 0.25f, 4.0f);
+          ImGui::Checkbox(launcherText("touchManager.preciseAim", "Precise aim").utf8Ptr(), &selected.preciseAim);
+        } else if (selected.kind == MobileTouchElementKind::HotbarSlider) {
+          ImGui::Checkbox(launcherText("touchPreview.hideWhenWindowsOpen", "Hide when windows open").utf8Ptr(), &selected.hideWhenWindowsOpen);
+          ImGui::Checkbox(launcherText("touchPreview.verticalSlider", "Vertical slider").utf8Ptr(), &selected.vertical);
+        } else if (selected.kind == MobileTouchElementKind::TargetWheel) {
+          ImGui::Checkbox(launcherText("touchPreview.hideWhenWindowsOpen", "Hide when windows open").utf8Ptr(), &selected.hideWhenWindowsOpen);
+          ImGui::Checkbox(launcherText("touchPreview.verticalLayout", "Vertical layout").utf8Ptr(), &selected.vertical);
+        }
+      }
+      ImGui::PopID();
     }
-    if (ImGui::Button(launcherText("common.done", "Done").utf8Ptr()))
-      state.touchPreviewOpen = false;
+    ImGui::PopItemWidth();
     ImGui::EndChild();
+
+    if (openNewButtonModal)
+      ImGui::OpenPopup(launcherText("touchManager.newButtonPopupTitle", "New Touch Button").utf8Ptr());
+    renderNewTouchButtonModal(state);
 
     // Register control drag hitboxes after the toolbar so overlapping controls
     // can always be pulled out from underneath it. Shapes are drawn with the
@@ -2878,6 +3630,7 @@ private:
     for (int i = 0; i < (int)state.touchElements.size(); ++i)
       renderTouchElementPreview(state, draw, min, displaySize, i, labels);
     draw->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+    syncMobileTouchElementsBridgeState(state.touchElements);
 
     float op = std::clamp(state.touchConfig.opacity, 0.0f, 1.0f);
     ImU32 labelColor = IM_COL32(255, 255, 255, (int)(230.0f * op));
@@ -2889,9 +3642,10 @@ private:
   }
 
   void renderLauncherUiSettings(LauncherState& state) {
-    static String lastLoggedLocale;
-    static String lastLoggedLanguageLabel;
+    float uiScale = launcherEffectiveUiScale();
+    float density = launcherDensityScale();
     beginLauncherScrollArea("LauncherUiSettingsScroll", state);
+    ImGui::PushItemWidth(launcherControlItemWidth());
 
     ImGui::TextUnformatted(launcherText("uiSettings.title", "Settings").utf8Ptr());
     ImGui::Separator();
@@ -2902,13 +3656,14 @@ private:
     if (ImGui::Button(launcherText("common.save", "Save").utf8Ptr())) {
       persistLauncherState(state);
       reloadLauncherLocalization(state.locale);
+      m_launcherFontAtlasDirty = true;
     }
 
     sameLineIfNextFits(imguiButtonWidth(launcherText("uiSettings.credits", "Credits").utf8Ptr()));
     String creditsTitle = launcherText("uiSettings.credits", "Credits");
     if (ImGui::Button(creditsTitle.utf8Ptr()))
       ImGui::OpenPopup(creditsTitle.utf8Ptr());
-    ImGui::SetNextWindowSize(ImVec2(std::min(540.0f, ImGui::GetIO().DisplaySize.x - 32.0f), 0), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(std::min(540.0f * uiScale, ImGui::GetIO().DisplaySize.x - 32.0f * density), 0), ImGuiCond_Appearing);
     if (ImGui::BeginPopupModal(creditsTitle.utf8Ptr(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
       // Keep this list in sync with docs/contributing.md when accepting work.
       ImGui::TextUnformatted("oSBM / OpenStarbound Mobile");
@@ -2924,6 +3679,8 @@ private:
         ImGui::CloseCurrentPopup();
       ImGui::EndPopup();
     }
+
+    renderLauncherSectionHeader(launcherText("uiSettings.interface", "Interface & Language"));
 
     std::vector<pair<String, String>> localeChoices{
       {launcherText("uiSettings.language.system", "System default"), SystemLocaleMarker},
@@ -2945,6 +3702,7 @@ private:
         if (ImGui::Selectable(localeChoices[i].first.utf8Ptr(), selected)) {
           state.locale = localeChoices[i].second;
           reloadLauncherLocalization(state.locale);
+          m_launcherFontAtlasDirty = true;
           persistLauncherState(state);
         }
         if (selected)
@@ -2954,6 +3712,9 @@ private:
     }
 
     ImGui::SliderFloat(launcherText("uiSettings.scale", "Launcher UI size").utf8Ptr(), &state.uiConfig.scale, 0.75f, 1.75f, "%.2fx");
+    String scaleHint = launcherText("uiSettings.scaleHint",
+        "Adjusts launcher text and control size. 1.00x is tuned automatically for your screen density.");
+    renderLauncherHint(scaleHint);
     ImGui::ColorEdit3(launcherText("uiSettings.accentColor", "Accent color").utf8Ptr(), state.uiConfig.accentColor.data(),
         ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoAlpha);
 
@@ -2963,9 +3724,7 @@ private:
     }
 
 #if defined(STAR_SYSTEM_ANDROID) || defined(STAR_SYSTEM_IOS)
-    ImGui::Dummy(ImVec2(0.0f, 8.0f));
-    ImGui::TextUnformatted(launcherText("uiSettings.display", "Display").utf8Ptr());
-    ImGui::Separator();
+    renderLauncherSectionHeader(launcherText("uiSettings.display", "Display"));
     {
       bool fullscreen = m_fullscreenRender;
       if (ImGui::Checkbox(launcherText("uiSettings.fullscreenRender", "Fullscreen rendering").utf8Ptr(), &fullscreen)) {
@@ -2973,14 +3732,14 @@ private:
         persistLauncherState(state);
         syncWindowMetrics(true);
       }
-      ImGui::TextDisabled("%s", launcherText("uiSettings.fullscreenRenderHint",
-          "Off: the view avoids the notch / camera cutout (black bar). On: the game fills the whole screen and the cutout may cover content.").utf8Ptr());
+      String fsHint = launcherText("uiSettings.fullscreenRenderHint",
+          "Off: the view avoids the notch / camera cutout (black bar). On: the game fills the whole screen and the cutout may cover content.");
+      renderLauncherHint(fsHint);
     }
 #endif
 
 #if !defined(STAR_SYSTEM_ANDROID) && !defined(STAR_SYSTEM_IOS) && !defined(STAR_SYSTEM_SWITCH)
-    ImGui::Dummy(ImVec2(0.0f, 8.0f));
-    ImGui::TextUnformatted(launcherText("uiSettings.storage", "Storage").utf8Ptr());
+    renderLauncherSectionHeader(launcherText("uiSettings.storage", "Storage"));
     ImGui::TextWrapped("%s", m_storageRoot.utf8Ptr());
     if (ImGui::Button(launcherText("uiSettings.chooseStorageFolder", "Choose Storage Folder").utf8Ptr()))
       startDesktopStorageFolderPicker(state);
@@ -2996,13 +3755,12 @@ private:
         state.lastError = strf("{}", outputException(e, true));
       }
     }
-    ImGui::TextDisabled("%s", launcherText("uiSettings.storageRestartHint",
-        "The selected folder is used for saves, configuration, assets, logs, and mods after restarting. Existing files are not moved.").utf8Ptr());
+    String storageHint = launcherText("uiSettings.storageRestartHint",
+        "The selected folder is used for saves, configuration, assets, logs, and mods after restarting. Existing files are not moved.");
+    renderLauncherHint(storageHint);
 #endif
 
-    ImGui::Dummy(ImVec2(0.0f, 8.0f));
-    ImGui::TextUnformatted(launcherText("uiSettings.performance", "Performance").utf8Ptr());
-    ImGui::Separator();
+    renderLauncherSectionHeader(launcherText("uiSettings.performance", "Performance"));
 
     // Simulation tick rate: 60 Hz matches vanilla physics/animation
     // granularity; 30 Hz halves per-second sim cost for weaker devices
@@ -3022,7 +3780,8 @@ private:
         }
         ImGui::EndCombo();
       }
-      ImGui::TextDisabled("%s", launcherText("uiSettings.simRateHint", "60 Hz = smoother physics; 30 Hz = lighter on weak devices. Game speed is the same.").utf8Ptr());
+      String simHint = launcherText("uiSettings.simRateHint", "60 Hz = smoother physics; 30 Hz = lighter on weak devices. Game speed is the same.");
+      renderLauncherHint(simHint);
     }
 
     // Rendered-FPS cap, independent of the simulation rate. Unlimited lets a
@@ -3044,10 +3803,12 @@ private:
       auto capLabel = [&](int cap) {
         return cap == 0 ? launcherText("uiSettings.fpsCapUnlimited", "Unlimited") : strf("{}", cap);
       };
-      if (ImGui::BeginCombo(launcherText("uiSettings.fpsCap", "FPS cap").utf8Ptr(), capLabel(fpsCapChoices[capIndex]).utf8Ptr())) {
+      String activeCapLabel = capLabel(fpsCapChoices[capIndex]);
+      if (ImGui::BeginCombo(launcherText("uiSettings.fpsCap", "FPS cap").utf8Ptr(), activeCapLabel.utf8Ptr())) {
         for (int i = 0; i < (int)(sizeof(fpsCapChoices) / sizeof(fpsCapChoices[0])); ++i) {
           bool selected = capIndex == i;
-          if (ImGui::Selectable(capLabel(fpsCapChoices[i]).utf8Ptr(), selected)) {
+          String choiceLabel = capLabel(fpsCapChoices[i]);
+          if (ImGui::Selectable(choiceLabel.utf8Ptr(), selected)) {
             m_perfFpsCap = fpsCapChoices[i];
             persistLauncherState(state);
           }
@@ -3058,9 +3819,7 @@ private:
       }
     }
 
-    ImGui::Dummy(ImVec2(0.0f, 8.0f));
-    ImGui::TextUnformatted(launcherText("uiSettings.memory", "Memory").utf8Ptr());
-    ImGui::Separator();
+    renderLauncherSectionHeader(launcherText("uiSettings.memory", "Memory"));
 
     // Live reading so the numbers here mean something while you pick a limit;
     // this screen is also where a player lands after an out-of-memory crash.
@@ -3078,22 +3837,24 @@ private:
     // ceiling the least recently used entries are dropped; they reload from
     // disk on demand, so too low a value trades RAM for load hitches.
     {
-      static int const cacheChoices[] = {0, 64, 96, 128, 192, 256};
-      int cacheIndex = 0;
-      for (int i = 0; i < (int)(sizeof(cacheChoices) / sizeof(cacheChoices[0])); ++i) {
-        if (cacheChoices[i] == m_perfAssetCacheMB) {
-          cacheIndex = i;
-          break;
-        }
-      }
+#ifdef STAR_SYSTEM_SWITCH
+      static int const cacheChoices[] = {64, 96, 128};
+#else
+      static int const cacheChoices[] = {0, 128, 256, 384, 512, 768, 1024};
+#endif
+      int cacheCap = maxAssetCacheMB();
       auto cacheLabel = [&](int mb) {
         return mb == 0 ? launcherText("uiSettings.assetCacheUnlimited", "No limit") : strf("{} MB", mb);
       };
+      String activeCacheLabel = cacheLabel(m_perfAssetCacheMB);
       if (ImGui::BeginCombo(launcherText("uiSettings.assetCache", "Asset cache limit").utf8Ptr(),
-              cacheLabel(cacheChoices[cacheIndex]).utf8Ptr())) {
+              activeCacheLabel.utf8Ptr())) {
         for (int i = 0; i < (int)(sizeof(cacheChoices) / sizeof(cacheChoices[0])); ++i) {
-          bool selected = cacheIndex == i;
-          if (ImGui::Selectable(cacheLabel(cacheChoices[i]).utf8Ptr(), selected)) {
+          if (cacheCap > 0 && cacheChoices[i] > cacheCap)
+            continue;
+          bool selected = m_perfAssetCacheMB == cacheChoices[i];
+          String choiceLabel = cacheLabel(cacheChoices[i]);
+          if (ImGui::Selectable(choiceLabel.utf8Ptr(), selected)) {
             m_perfAssetCacheMB = cacheChoices[i];
             persistLauncherState(state);
           }
@@ -3102,8 +3863,43 @@ private:
         }
         ImGui::EndCombo();
       }
-      ImGui::TextDisabled("%s", launcherText("uiSettings.assetCacheHint",
-          "Caps decompressed images and sounds held in RAM. Lower if heavy mod packs run out of memory; raise it if you see reload stutter. Takes effect on next launch.").utf8Ptr());
+      String cacheHint = launcherText("uiSettings.assetCacheHint",
+          "Caps decompressed images and sounds held in RAM. Lower if heavy mod packs run out of memory; raise it if you see reload stutter. Takes effect on next launch.");
+      renderLauncherHint(cacheHint);
+    }
+
+    {
+      bool compiledCache = m_perfCompiledModCache;
+      if (ImGui::Checkbox(launcherText("uiSettings.compiledModCache", "Compiled mod startup cache").utf8Ptr(), &compiledCache)) {
+        m_perfCompiledModCache = compiledCache;
+        persistLauncherState(state);
+      }
+      String compiledCacheHint = launcherText("uiSettings.compiledModCacheHint",
+          "Compiles and saves patched mod JSON per Mod Pack on first launch (like shader caching). Subsequent launches skip disk scanning, JSON parsing, and patching. Automatically rebuilds when mods change.");
+      renderLauncherHint(compiledCacheHint);
+    }
+
+    {
+      bool keepInRam = m_perfKeepStartupCacheInRam;
+      if (ImGui::Checkbox(launcherText("uiSettings.keepStartupCacheInRam", "Keep loaded mod cache in RAM").utf8Ptr(), &keepInRam)) {
+        m_perfKeepStartupCacheInRam = keepInRam;
+        persistLauncherState(state);
+      }
+      String keepInRamHint = launcherText("uiSettings.keepStartupCacheInRamHint",
+          "Keeps compiled mod data and loaded assets warm in memory after startup for faster world loading and crafting menus. Recommended on 8GB+ devices.");
+      renderLauncherHint(keepInRamHint);
+    }
+
+    {
+      uint64_t cacheBytes = totalModCacheBytes();
+      String clearBtnLabel = strf("{} ({})",
+          launcherText("modManager.clearAllCaches", "Clear All Mod Caches"),
+          formatCacheSizeMB(cacheBytes));
+      if (ImGui::Button(clearBtnLabel.utf8Ptr())) {
+        clearAllModCaches();
+        state.lastStatus = launcherText("status.allModCachesCleared", "Cleared all compiled mod caches.");
+        state.lastError.clear();
+      }
     }
 
     {
@@ -3112,11 +3908,105 @@ private:
         m_perfSmallTextureAtlas = small;
         persistLauncherState(state);
       }
-      ImGui::TextDisabled("%s", launcherText("uiSettings.smallTextureAtlasHint",
-          "Uses 2048x2048 instead of 4096x4096 texture pages: less memory wasted on partly-filled pages, slightly more draw work. Takes effect on next launch.").utf8Ptr());
+      String atlasHint = launcherText("uiSettings.smallTextureAtlasHint",
+          "Uses 2048x2048 instead of 4096x4096 texture pages: less memory wasted on partly-filled pages, slightly more draw work. Takes effect on next launch.");
+      renderLauncherHint(atlasHint);
     }
 
+    ImGui::PopItemWidth();
     ImGui::EndChild();
+  }
+
+  static void syncTouchLayout(MobileTouchConfig& cfg, MobileTouchLayout layout) {
+    cfg.revamped = layout != MobileTouchLayout::Legacy;
+    cfg.tabletMode = layout == MobileTouchLayout::Tablet;
+  }
+
+  static std::vector<MobileTouchElement>& layoutElementsSlot(LauncherState& state, MobileTouchLayout layout) {
+    if (layout == MobileTouchLayout::Legacy)
+      return state.legacyTouchElements;
+    if (layout == MobileTouchLayout::Tablet)
+      return state.tabletTouchElements;
+    return state.revampedTouchElements;
+  }
+
+  static std::vector<MobileTouchElement> const& activeLayoutElements(LauncherState const& state) {
+    if (state.touchLayout == MobileTouchLayout::Legacy)
+      return state.legacyTouchElements;
+    if (state.touchLayout == MobileTouchLayout::Tablet)
+      return state.tabletTouchElements;
+    return state.revampedTouchElements;
+  }
+
+  String touchLayoutLabel(MobileTouchLayout layout) const {
+    if (layout == MobileTouchLayout::Legacy)
+      return launcherText("touchManager.legacy", "Legacy");
+    if (layout == MobileTouchLayout::Tablet)
+      return launcherText("touchManager.tablet", "Tablet (optimized)");
+    return launcherText("touchManager.revamped", "Revamped (default)");
+  }
+
+  String localizedTouchElementLabel(MobileTouchElement const& element) const {
+    if (element.id == "interact" && element.label == "E")
+      return launcherText("touchElement.revampedInteract", "Interact (E)");
+    if (element.id == "autoAim")
+      return launcherText("touchElement.autoAim", "Auto-Aim Toggle");
+    if (element.id == "hotbarSlider")
+      return launcherText("touchElement.hotbarSlider", "Hotbar 1-6 Slider");
+    if (element.id == "astrolabe" && (element.label.empty() || element.label == "Wheel"
+        || element.label == "Astrolabe" || element.label == "星盘"
+        || element.label == launcherText("touchElement.astrolabe", "Wheel")))
+      return launcherText("touchElement.astrolabe", "Wheel");
+    if (element.id == "mmWheel" && (element.label.empty() || element.label == "MM"
+        || element.label == "物质枪"
+        || element.label == launcherText("touchElement.mmWheel", "MM")))
+      return launcherText("touchElement.mmWheel", "MM");
+    if (element.id == "targetWheel" || element.kind == MobileTouchElementKind::TargetWheel)
+      return launcherText("touchElement.targetWheel", "Target Lock");
+
+    struct ElementLabelKey {
+      char const* english;
+      char const* key;
+    };
+    static ElementLabelKey const kLabels[] = {
+      {"Primary", "touchElement.primary"},
+      {"Secondary", "touchElement.secondary"},
+      {"Move", "touchElement.move"},
+      {"Aim", "touchElement.aimJoystick"},
+      {"Joystick", "touchElement.joystick"},
+      {"D-PAD", "touchElement.dpad"},
+      {"Perf", "touchElement.perfCounter"},
+      {"Gyro", "touchElement.gyro"},
+      {"Left hand", "touchElement.revampedLeftHand"},
+      {"Right hand", "touchElement.revampedRightHand"},
+      {"Jump", "touchElement.revampedJump"},
+      {"Pause", "touchElement.revampedPause"},
+      {"Chat", "touchElement.revampedChat"},
+      {"Show / hide controls", "touchElement.showHideControls"},
+      {"Previous slot", "touchElement.previousSlot"},
+      {"Next slot", "touchElement.nextSlot"},
+      {"Swap hotbars", "touchElement.swapHotbars"},
+      {"Walk / precise mining", "touchElement.walkPreciseMining"},
+      {"Look around", "touchElement.lookAround"},
+      {"Aim mode", "touchElement.aimMode"},
+      {"Dash / body tech", "touchElement.dashBodyTech"},
+      {"Head tech", "touchElement.headTech"},
+      {"Hotbar 1-6", "touchElement.hotbarSlider"},
+      {"AIM", "touchElement.autoAim"},
+      {"Auto-Aim", "touchElement.autoAim"},
+      {"Wheel", "touchElement.astrolabe"},
+      {"MM", "touchElement.mmWheel"},
+      {"Target Lock", "touchElement.targetWheel"}
+    };
+    for (auto const& entry : kLabels) {
+      if (element.label == entry.english)
+        return launcherText(entry.key, element.label);
+    }
+    if (element.id == "shift" && element.label == "Shift")
+      return launcherText("touchElement.shift", element.label);
+    if (element.id == "ctrl" && element.label == "Ctrl")
+      return launcherText("touchElement.ctrl", element.label);
+    return element.label;
   }
 
   void renderTouchManager(LauncherState& state) {
@@ -3124,10 +4014,13 @@ private:
     if (!gyroAvailable)
       state.touchConfig.gyroEnabled = false;
 
+    float uiScale = launcherEffectiveUiScale();
+
     ImGui::TextUnformatted(launcherText("touchManager.title", "Controls/Overlay").utf8Ptr());
     ImGui::Separator();
 
     beginLauncherScrollArea("TouchManagerScroll", state);
+    ImGui::PushItemWidth(launcherControlItemWidth());
     if (ImGui::Button(launcherText("common.backToLauncher", "Back to Launcher").utf8Ptr()))
       state.touchManagerOpen = false;
     sameLineIfNextFits(imguiButtonWidth(launcherText("gamepadManager.open", "Gamepad Controls").utf8Ptr()));
@@ -3140,25 +4033,49 @@ private:
     if (ImGui::Button(launcherText("common.save", "Save").utf8Ptr()))
       persistLauncherState(state);
 
-    String layoutName = state.touchConfig.revamped
-        ? launcherText("touchManager.revamped", "Revamped (default)") : launcherText("touchManager.legacy", "Legacy");
-    if (ImGui::BeginCombo(launcherText("touchManager.layout", "Control layout").utf8Ptr(), layoutName.utf8Ptr())) {
-      for (bool revamped : {true, false}) {
-        String name = revamped ? launcherText("touchManager.revamped", "Revamped (default)") : launcherText("touchManager.legacy", "Legacy");
-        if (ImGui::Selectable(name.utf8Ptr(), state.touchConfig.revamped == revamped) && state.touchConfig.revamped != revamped) {
-          (state.touchConfig.revamped ? state.revampedTouchElements : state.legacyTouchElements) = state.touchElements;
-          state.touchConfig.revamped = revamped;
-          state.touchElements = revamped ? state.revampedTouchElements : state.legacyTouchElements;
+    renderLauncherSectionHeader(launcherText("touchManager.layoutSection", "Layout & Tablet Presets"));
+    String layoutComboLabel = launcherText("touchManager.layout", "Control layout");
+    String layoutName = touchLayoutLabel(state.touchLayout);
+    if (ImGui::BeginCombo(layoutComboLabel.utf8Ptr(), layoutName.utf8Ptr())) {
+      for (MobileTouchLayout candidate : {MobileTouchLayout::Revamped, MobileTouchLayout::Tablet, MobileTouchLayout::Legacy}) {
+        String name = touchLayoutLabel(candidate);
+        if (ImGui::Selectable(name.utf8Ptr(), state.touchLayout == candidate) && state.touchLayout != candidate) {
+          layoutElementsSlot(state, state.touchLayout) = state.touchElements;
+          state.touchLayout = candidate;
+          syncTouchLayout(state.touchConfig, candidate);
+          state.touchElements = activeLayoutElements(state);
           state.selectedTouchElement = 0;
+          state.touchLabelBufferElementId.clear();
           persistLauncherState(state);
         }
       }
       ImGui::EndCombo();
     }
-    if (state.touchConfig.revamped)
-      ImGui::TextWrapped("%s", launcherText("touchManager.revampedHint",
-        "Aim mode cycles left hand, right hand, both hands, then aim only. Walk also enables precise mining. Hide controls cycles full, sticks, then hidden HUD; its button stays available.").utf8Ptr());
-    ImGui::TextUnformatted(launcherText("touchManager.touchSection", "Controls").utf8Ptr());
+    String tabletPresetLabel = launcherText("touchManager.applyTabletPreset", "Apply Tablet Ergonomics Preset");
+    if (ImGui::Button(tabletPresetLabel.utf8Ptr())) {
+      layoutElementsSlot(state, state.touchLayout) = state.touchElements;
+      state.touchLayout = MobileTouchLayout::Tablet;
+      state.tabletTouchElements = defaultTouchElements(MobileTouchLayout::Tablet);
+      state.touchElements = state.tabletTouchElements;
+      applyTabletPresetConfig(state.touchConfig);
+      state.selectedTouchElement = 0;
+      state.touchLabelBufferElementId.clear();
+      persistLauncherState(state);
+    }
+    String tabletPresetHint = launcherText("touchManager.applyTabletPresetHint",
+        "Switches to edge-anchored Tablet layout with drag-to-aim primary/secondary buttons, accelerated right-side touchpad, floating joysticks, and high-contrast reticle.");
+    renderLauncherHint(tabletPresetHint);
+
+    if (state.touchLayout == MobileTouchLayout::Tablet) {
+      String tabletHint = launcherText("touchManager.tabletHint",
+          "Hold and drag the Primary or Secondary button to steer the cursor while mining/attacking without blocking the center of the screen.");
+      renderLauncherHint(tabletHint);
+    } else if (state.touchConfig.revamped) {
+      String revampedHint = launcherText("touchManager.revampedHint",
+        "Aim mode cycles left hand, right hand, both hands, then aim only. Walk also enables precise mining. Hide controls cycles full, sticks, then hidden HUD; its button stays available.");
+      renderLauncherHint(revampedHint);
+    }
+    renderLauncherSectionHeader(launcherText("touchManager.touchSection", "Controls"));
     ImGui::Checkbox(launcherText("touchManager.enableOverlay", "Enable touch overlay").utf8Ptr(), &state.touchConfig.enabled);
     ImGui::Checkbox(launcherText("touchManager.enableDirectGestures", "Enable direct screen touch gestures").utf8Ptr(), &state.touchConfig.directTouchGestures);
     if (state.touchConfig.directTouchGestures) {
@@ -3183,19 +4100,74 @@ private:
         }
         ImGui::EndCombo();
       }
-      ImGui::TextDisabled("%s", launcherText("touchManager.gestureModeHint",
-          "Touchscreen: cursor tracks your finger directly. Touchpad: swipe to move the cursor relatively, like a laptop touchpad.").utf8Ptr());
+      String gestureModeHint = launcherText("touchManager.gestureModeHint",
+          "Touchscreen: cursor tracks your finger directly. Touchpad: swipe to move the cursor relatively, like a laptop touchpad.");
+      renderLauncherHint(gestureModeHint);
+      if (touchpad) {
+        String sensLabel = launcherText("touchManager.touchpadSensitivity", "Touchpad sensitivity");
+        ImGui::SliderFloat(sensLabel.utf8Ptr(), &state.touchConfig.touchpadSensitivity, 0.25f, 4.0f, "%.2fx");
+        String accelLabel = launcherText("touchManager.touchpadAcceleration", "Touchpad acceleration");
+        ImGui::SliderFloat(accelLabel.utf8Ptr(), &state.touchConfig.touchpadAcceleration, 0.0f, 3.0f, "%.2f");
+      } else {
+        String offsetLabel = launcherText("touchManager.touchCursorOffsetY", "Touch cursor offset (dp)");
+        ImGui::SliderFloat(offsetLabel.utf8Ptr(), &state.touchConfig.touchCursorOffsetY, 0.0f, 140.0f, "%.0f dp");
+        String offsetHint = launcherText("touchManager.touchCursorOffsetYHint",
+            "Raises the cursor above your fingertip during gameplay so your finger does not cover the block being mined or placed.");
+        renderLauncherHint(offsetHint);
+      }
+      String rightZoneLabel = launcherText("touchManager.touchpadRightZoneOnly", "Right-side aim zone only");
+      ImGui::Checkbox(rightZoneLabel.utf8Ptr(), &state.touchConfig.touchpadRightZoneOnly);
+      String rightZoneHint = launcherText("touchManager.touchpadRightZoneOnlyHint",
+          "Prevents accidental aim swipes on the left side near the movement joystick (taps still pass through).");
+      renderLauncherHint(rightZoneHint);
       renderTouchActionCombo(state, launcherText("touchManager.singleTouchAction", "Single-touch action").utf8Ptr(),
           state.touchConfig.directTouchSingleAction, "directTouchSingleAction");
       renderTouchActionCombo(state, launcherText("touchManager.twoFingerTouchAction", "Two-finger touch action").utf8Ptr(),
           state.touchConfig.directTouchTwoFingerAction, "directTouchTwoFingerAction");
-      ImGui::TextDisabled("%s", launcherText("touchManager.directTouchActionHint",
-          "What single-finger and two-finger taps/holds do. Defaults match the classic behavior (aim/attack, secondary aim/use). Pick No Action to disable a gesture.").utf8Ptr());
+      String directActionHint = launcherText("touchManager.directTouchActionHint",
+          "What single-finger and two-finger taps/holds do. Defaults match the classic behavior (aim/attack, secondary aim/use). Pick No Action to disable a gesture.");
+      renderLauncherHint(directActionHint);
       ImGui::Unindent();
     }
+    renderLauncherSectionHeader(launcherText("touchManager.aimSection", "Aiming & Tablet Ergonomics"));
+    String reticleLabel = launcherText("touchManager.enhancedAimReticle", "Enhanced aim reticle");
+    ImGui::Checkbox(reticleLabel.utf8Ptr(), &state.touchConfig.enhancedAimReticle);
+    String floatingLabel = launcherText("touchManager.floatingJoysticks", "Floating joysticks");
+    ImGui::Checkbox(floatingLabel.utf8Ptr(), &state.touchConfig.floatingJoysticks);
+    String autoFireLabel = launcherText("touchManager.aimStickAutoFireThreshold", "Aim stick auto-fire threshold");
+    ImGui::SliderFloat(autoFireLabel.utf8Ptr(), &state.touchConfig.aimStickAutoFireThreshold, 0.0f, 1.0f, "%.2f");
+    String autoFireHint = launcherText("touchManager.aimStickAutoFireHint",
+        "0.00 = fire immediately past deadzone; 0.80 = inner ring aims only, outer ring fires; 1.00 = aim only (never auto-fire).");
+    renderLauncherHint(autoFireHint);
+    String dirRangeLabel = launcherText("touchManager.directionalAimRadiusScale", "Directional aim range");
+    ImGui::SliderFloat(dirRangeLabel.utf8Ptr(), &state.touchConfig.directionalAimRadiusScale, 0.5f, 2.2f, "%.2fx");
     ImGui::Checkbox(launcherText("touchManager.joystickAimCursor", "Enable joystick aim cursor").utf8Ptr(), &state.touchConfig.joystickAimCursorEnabled);
-    ImGui::TextDisabled("%s", launcherText("touchManager.joystickAimCursorHint",
-        "Shows the aim cursor while aiming with a joystick, from the touch-screen aim joystick or a physical controller.").utf8Ptr());
+    String stickCursorHint = launcherText("touchManager.joystickAimCursorHint",
+        "Shows the aim cursor while aiming with a joystick, from the touch-screen aim joystick or a physical controller.");
+    renderLauncherHint(stickCursorHint);
+
+    renderLauncherSectionHeader(launcherText("touchManager.combatSection", "Combat & Interaction Assist"));
+    ImGui::Checkbox(launcherText("touchManager.tapToInteract", "Tap chests / doors / NPCs directly to interact").utf8Ptr(), &state.touchConfig.tapToInteract);
+    String tapInteractHint = launcherText("touchManager.tapToInteractHint",
+        "In Touchpad mode (with single-tap set to None), tapping near a reachable chest or NPC opens it without swinging weapons; E also prefers nearby objects.");
+    renderLauncherHint(tapInteractHint);
+    ImGui::Checkbox(launcherText("touchManager.autoAimAssist", "Soul-Knight auto-aim lock-on").utf8Ptr(), &state.touchConfig.autoAimAssist);
+    if (state.touchConfig.autoAimAssist) {
+      ImGui::Indent();
+      ImGui::SliderFloat(launcherText("touchManager.autoAimRange", "Auto-aim lock range (tiles)").utf8Ptr(), &state.touchConfig.autoAimRange, 6.0f, 28.0f, "%.0f");
+      ImGui::Checkbox(launcherText("touchManager.autoAttackOnLock", "Auto-attack locked enemies").utf8Ptr(), &state.touchConfig.autoAttackOnLock);
+      ImGui::Unindent();
+    }
+    ImGui::Checkbox(launcherText("touchManager.autoTurnWithMovement", "Auto-turn aim when moving").utf8Ptr(), &state.touchConfig.autoTurnWithMovement);
+    String combatAssistHint = launcherText("touchManager.combatAssistHint",
+        "Automatically faces your walk direction or locks onto visible hostiles while holding weapons; yields while mining/placing blocks or sliding your finger.");
+    renderLauncherHint(combatAssistHint);
+    ImGui::Checkbox(launcherText("touchManager.hideTopRightHud", "Use Astrolabe wheel instead of top-right menu").utf8Ptr(), &state.touchConfig.hideTopRightHud);
+    String hideHudHint = launcherText("touchManager.hideTopRightHudHint",
+        "Hides the cluttered top-right icons and manages Crafting, Inventory, Quests, Beam and Game Menu from the radial Astrolabe.");
+    renderLauncherHint(hideHudHint);
+
+    renderLauncherSectionHeader(launcherText("touchManager.appearanceSection", "Appearance & Sensitivity"));
     ImGui::BeginDisabled(!gyroAvailable);
     ImGui::Checkbox(launcherText("touchManager.enableGyroAim", "Enable gyro aim").utf8Ptr(), &state.touchConfig.gyroEnabled);
     ImGui::EndDisabled();
@@ -3207,6 +4179,18 @@ private:
     ImGui::SliderFloat(launcherText("touchManager.globalControlSize", "Global control size").utf8Ptr(), &state.touchConfig.size, 0.6f, 1.8f);
     ImGui::SliderFloat(launcherText("touchManager.outlineThickness", "Button outline thickness").utf8Ptr(), &state.touchConfig.outlineThickness, 1.0f, 5.0f);
     ImGui::SliderFloat(launcherText("touchManager.joystickDeadzone", "Joystick deadzone").utf8Ptr(), &state.touchConfig.deadzone, 0.0f, 0.6f);
+    ImGui::Checkbox(launcherText("touchManager.hapticsEnabled", "Touch & combat haptic vibration").utf8Ptr(), &state.touchConfig.hapticsEnabled);
+    if (state.touchConfig.hapticsEnabled) {
+      ImGui::Indent();
+      ImGui::SliderFloat(launcherText("touchManager.hapticStrength", "Vibration strength").utf8Ptr(), &state.touchConfig.hapticStrength, 0.25f, 3.0f, "%.2fx");
+      String hapticTestLabel = launcherText("touchManager.hapticTest", "Test Vibration");
+      sameLineIfNextFits(imguiButtonWidth(hapticTestLabel.utf8Ptr()));
+      if (ImGui::Button(hapticTestLabel.utf8Ptr())) {
+        syncMobileTouchBridgeState(state.touchConfig);
+        triggerMobileHaptic(45, 255);
+      }
+      ImGui::Unindent();
+    }
     ImGui::BeginDisabled(!gyroAvailable);
     ImGui::SliderFloat(launcherText("touchManager.gyroSensitivity", "Gyro sensitivity").utf8Ptr(), &state.touchConfig.gyroSensitivity, 0.10f, 12.0f);
     ImGui::Checkbox(launcherText("touchManager.invertGyroX", "Invert gyro X axis").utf8Ptr(), &state.touchConfig.gyroInvertX);
@@ -3219,65 +4203,30 @@ private:
       state.newTouchButtonSize = 1.0f;
       ImGui::OpenPopup(launcherText("touchManager.newButtonPopupTitle", "New Touch Button").utf8Ptr());
     }
+    renderNewTouchButtonModal(state);
 
-    if (ImGui::BeginPopupModal(launcherText("touchManager.newButtonPopupTitle", "New Touch Button").utf8Ptr(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-      auto choices = touchActionChoices();
-      if (state.newTouchActionIndex < 0 || state.newTouchActionIndex >= (int)choices.size())
-        state.newTouchActionIndex = 0;
-      if (ImGui::BeginCombo(launcherText("touchManager.interaction", "Interaction").utf8Ptr(), choices[state.newTouchActionIndex].first.utf8Ptr())) {
-        for (int i = 0; i < (int)choices.size(); ++i) {
-          bool selected = state.newTouchActionIndex == i;
-          if (ImGui::Selectable(choices[i].first.utf8Ptr(), selected))
-            state.newTouchActionIndex = i;
-          if (selected)
-            ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-      }
-      ImGui::SliderFloat(launcherText("touchManager.buttonSize", "Button size").utf8Ptr(), &state.newTouchButtonSize, 0.45f, 2.4f);
-      if (ImGui::Button(launcherText("common.create", "Create").utf8Ptr(), ImVec2(140.0f, 0.0f))) {
-        auto action = choices[state.newTouchActionIndex].second;
-        MobileTouchElement element;
-        element.id = strf("custom{}", state.touchElements.size() + 1);
-        element.label = actionName(action);
-        element.kind = MobileTouchElementKind::Button;
-        element.enabled = true;
-        element.position = {0.50f, 0.50f};
-        element.size = state.newTouchButtonSize;
-        element.action = action;
-        state.touchElements.push_back(element);
-        state.selectedTouchElement = (int)state.touchElements.size() - 1;
-        state.touchPreviewOpen = true;
-        ImGui::CloseCurrentPopup();
-      }
-      sameLineIfNextFits(imguiButtonWidth(launcherText("common.cancel", "Cancel").utf8Ptr(), ImVec2(140.0f, 0.0f)));
-      if (ImGui::Button(launcherText("common.cancel", "Cancel").utf8Ptr(), ImVec2(140.0f, 0.0f)))
-        ImGui::CloseCurrentPopup();
-      ImGui::EndPopup();
-    }
-
-    ImGui::Separator();
-    float listHeight = std::max(240.0f, ImGui::GetContentRegionAvail().y - ImGui::GetStyle().ItemSpacing.y);
+    renderLauncherSectionHeader(launcherText("touchManager.elementsSection", "On-Screen Controls"));
+    ImGui::PopItemWidth();
+    float listHeight = std::max(260.0f * uiScale, ImGui::GetContentRegionAvail().y - ImGui::GetStyle().ItemSpacing.y);
     if (ImGui::BeginChild("TouchControlList", ImVec2(0.0f, listHeight), true, ImGuiWindowFlags_AlwaysVerticalScrollbar)) {
+      int deleteIndex = -1;
       for (int i = 0; i < (int)state.touchElements.size(); ++i) {
         auto& element = state.touchElements[i];
         ImGui::PushID(element.id.utf8Ptr());
         ImGui::Checkbox("##enabled", &element.enabled);
         ImGui::SameLine();
         bool selected = state.selectedTouchElement == i;
-        String listLabel = element.label.empty() ? launcherText("touchManager.blankLabel", "(blank)") : element.label;
+        String resolvedLabel = localizedTouchElementLabel(element);
+        String listLabel = resolvedLabel.empty()
+            ? launcherText("touchManager.blankLabel", "(blank)")
+            : resolvedLabel;
         if (ImGui::Selectable(listLabel.utf8Ptr(), selected, ImGuiSelectableFlags_AllowItemOverlap))
           state.selectedTouchElement = i;
         if (selected) {
           ImGui::Indent();
-          if (state.touchLabelBufferElementId != element.id) {
-            state.touchLabelBufferElementId = element.id;
-            std::snprintf(state.touchLabelBuffer, sizeof(state.touchLabelBuffer), "%s", element.label.utf8Ptr());
-          }
-          if (element.kind == MobileTouchElementKind::Button) {
-            if (ImGui::InputText(launcherText("touchManager.displayedText", "Displayed text").utf8Ptr(), state.touchLabelBuffer, sizeof(state.touchLabelBuffer)))
-              element.label = String(state.touchLabelBuffer).trim();
-          }
+          ImGui::PushItemWidth(launcherControlItemWidth());
+          if (element.kind == MobileTouchElementKind::Button)
+            renderTouchElementLabelInput(state, element);
           ImGui::SliderFloat(launcherText("touchManager.elementSize", "Size").utf8Ptr(), &element.size, 0.45f, 2.4f);
           float position[2] = {element.position[0], element.position[1]};
           if (ImGui::SliderFloat2(launcherText("touchManager.position", "Position").utf8Ptr(), position, 0.03f, 0.97f))
@@ -3285,27 +4234,51 @@ private:
           if (element.kind == MobileTouchElementKind::Button) {
             renderTouchActionCombo(state, launcherText("touchManager.interaction", "Interaction").utf8Ptr(), element.action, element.id + ":action");
             renderTouchPressModeCombo(element);
-          }
-          else if (element.kind == MobileTouchElementKind::DPad) {
-            renderTouchActionCombo(state, launcherText("touchManager.directionUp", "Up").utf8Ptr(), element.upAction, element.id + ":up");
-            renderTouchActionCombo(state, launcherText("touchManager.directionDown", "Down").utf8Ptr(), element.downAction, element.id + ":down");
-            renderTouchActionCombo(state, launcherText("touchManager.directionLeft", "Left").utf8Ptr(), element.leftAction, element.id + ":left");
-            renderTouchActionCombo(state, launcherText("touchManager.directionRight", "Right").utf8Ptr(), element.rightAction, element.id + ":right");
+            String dragToAimLabel = launcherText("touchManager.dragToAim", "Drag button to aim");
+            ImGui::Checkbox(dragToAimLabel.utf8Ptr(), &element.dragToAim);
+            String dragToAimHint = launcherText("touchManager.dragToAimHint",
+                "Hold and slide your thumb on this button to move the aim cursor while firing or mining.");
+            renderLauncherHint(dragToAimHint);
+            ImGui::Checkbox(launcherText("touchPreview.hideWhenWindowsOpen", "Hide when windows open").utf8Ptr(), &element.hideWhenWindowsOpen);
+            if (element.id.beginsWith("custom") && ImGui::Button(launcherText("touchPreview.deleteButton", "Delete").utf8Ptr()))
+              deleteIndex = i;
+          } else if (element.kind == MobileTouchElementKind::DPad) {
+            renderDPadDirectionCombos(state, element, element.id);
           } else if (element.kind == MobileTouchElementKind::AimJoystick) {
             ImGui::Checkbox(launcherText("touchManager.preciseAim", "Precise aim").utf8Ptr(), &element.preciseAim);
             ImGui::SliderFloat(launcherText("touchManager.aimSensitivity", "Aim sensitivity").utf8Ptr(), &element.aimSensitivity, 0.25f, 4.0f);
-            if (element.preciseAim)
-              ImGui::TextDisabled("%s", launcherText("touchManager.preciseAimHint", "Precise aim moves the virtual cursor.").utf8Ptr());
-            else
-              ImGui::TextDisabled("%s", launcherText("touchManager.directionalAimHint", "Directional aim points around the player.").utf8Ptr());
+            String aimHint = element.preciseAim
+                ? launcherText("touchManager.preciseAimHint", "Precise aim moves the virtual cursor.")
+                : launcherText("touchManager.directionalAimHint", "Directional aim points around the player.");
+            renderLauncherHint(aimHint);
           } else if (element.kind == MobileTouchElementKind::PerformanceCounter) {
             perfCounterModeCombo(element.perfCounterMode);
+          } else if (element.kind == MobileTouchElementKind::HotbarSlider) {
+            ImGui::Checkbox(launcherText("touchManager.hotbarSliderVertical", "Vertical orientation (slide up/down)").utf8Ptr(), &element.vertical);
+            ImGui::Checkbox(launcherText("touchPreview.hideWhenWindowsOpen", "Hide when windows open").utf8Ptr(), &element.hideWhenWindowsOpen);
+            String sliderHint = launcherText("touchManager.hotbarSliderHint",
+                "Tap or slide across slots 1-6 to quickly switch equipment. Supports horizontal or vertical layout and custom size/position.");
+            renderLauncherHint(sliderHint);
+          } else if (element.kind == MobileTouchElementKind::TargetWheel) {
+            ImGui::Checkbox(launcherText("touchPreview.verticalLayout", "Vertical layout").utf8Ptr(), &element.vertical);
+            ImGui::Checkbox(launcherText("touchPreview.hideWhenWindowsOpen", "Hide when windows open").utf8Ptr(), &element.hideWhenWindowsOpen);
+            String targetWheelHint = launcherText("touchManager.targetWheelHint",
+                "Shows portrait medallions for nearby enemies and interactables while Auto-Aim is active.");
+            renderLauncherHint(targetWheelHint);
           } else {
-            ImGui::TextDisabled("%s", launcherText("touchManager.joystickHint", "Joystick sends movement keys.").utf8Ptr());
+            String joyHint = launcherText("touchManager.joystickHint", "Joystick sends movement keys.");
+            renderLauncherHint(joyHint);
           }
+          ImGui::PopItemWidth();
           ImGui::Unindent();
         }
         ImGui::PopID();
+      }
+      if (deleteIndex >= 0 && deleteIndex < (int)state.touchElements.size()) {
+        state.touchElements.erase(state.touchElements.begin() + deleteIndex);
+        state.selectedTouchElement = -1;
+        state.touchLabelBufferElementId.clear();
+        state.lastStatus = launcherText("touchManager.hotkeyRemoved", "Removed custom button.");
       }
     }
     ImGui::EndChild();
@@ -3463,6 +4436,12 @@ private:
       loggedLauncherFrame = true;
     }
 
+    if (m_launcherFontAtlasDirty) {
+      m_launcherFontAtlasDirty = false;
+      reloadLauncherFontAtlas();
+      refreshImGuiScale();
+    }
+
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplSDL3_NewFrame();
     drainAndroidImGuiEditKeys();
@@ -3582,6 +4561,9 @@ private:
     auto modsPath = modsDirectoryPath();
     if (!File::isDirectory(modsPath))
       File::makeDirectoryRecursive(modsPath);
+    if (state.modListDirty)
+      refreshModList(state, modsPath);
+    ensureValidModProfiles(state);
 
     bool launchPressed = false;
     bool mainLauncherOpen = !state.uiSettingsOpen && !state.touchManagerOpen && !state.modManagerOpen && !state.saveManagerOpen;
@@ -3593,14 +4575,14 @@ private:
     } else if (state.touchManagerOpen) {
       renderTouchManager(state);
     } else if (state.modManagerOpen) {
-      if (state.modListDirty)
-        refreshModList(state, modsPath);
-
       bool requestDeletePopup = false;
+      bool requestCreateProfilePopup = false;
+      bool requestRenameProfilePopup = false;
+      bool requestDeleteProfilePopup = false;
       beginLauncherScrollArea("ModManagerScroll", state);
 
       ImGui::TextUnformatted(launcherText("modManager.title", "Mod Manager").utf8Ptr());
-      ImGui::TextWrapped("%s", launcherText("modManager.description", "Browse installed mods, import new mods, and delete entries.").utf8Ptr());
+      ImGui::TextWrapped("%s", launcherText("modManager.description", "Browse installed mods, manage Mod Packs, import new mods, and control compiled mod caches.").utf8Ptr());
       ImGui::Separator();
 
       if (ImGui::Button(launcherText("common.backToLauncher", "Back to Launcher").utf8Ptr()))
@@ -3608,6 +4590,98 @@ private:
       sameLineIfNextFits(imguiButtonWidth(launcherText("common.refreshList", "Refresh List").utf8Ptr()));
       if (ImGui::Button(launcherText("common.refreshList", "Refresh List").utf8Ptr()))
         state.modListDirty = true;
+
+      // --- Mod Pack Profiles Section ---
+      ImGui::Separator();
+      renderLauncherSectionHeader(launcherText("modManager.packSection", "Mod Packs & Compiled Cache"));
+      {
+        auto& activeProfile = activeModProfile(state);
+        ImGui::SetNextItemWidth(std::min(360.0f * launcherEffectiveUiScale(), ImGui::GetContentRegionAvail().x));
+        if (ImGui::BeginCombo(launcherText("modManager.activePack", "Active Mod Pack").utf8Ptr(), activeProfile.name.utf8Ptr())) {
+          for (auto const& profile : state.modProfiles) {
+            bool selected = (profile.id == state.activeModProfileId);
+            if (ImGui::Selectable(strf("{}##pack_{}", profile.name, profile.id).c_str(), selected)) {
+              state.activeModProfileId = profile.id;
+              persistLauncherState(state);
+            }
+            if (selected)
+              ImGui::SetItemDefaultFocus();
+          }
+          ImGui::EndCombo();
+        }
+
+        if (ImGui::Button(launcherText("modManager.newPack", "New Pack").utf8Ptr())) {
+          state.modProfileCreateEmpty = true;
+          std::snprintf(state.modProfileNameBuffer, sizeof(state.modProfileNameBuffer), "%s %u",
+              launcherText("modManager.newPackDefaultPrefix", "Mod Pack").utf8Ptr(),
+              (unsigned)(state.modProfiles.size() + 1));
+          requestCreateProfilePopup = true;
+        }
+        sameLineIfNextFits(imguiButtonWidth(launcherText("modManager.clonePack", "Clone Pack").utf8Ptr()));
+        if (ImGui::Button(launcherText("modManager.clonePack", "Clone Pack").utf8Ptr())) {
+          state.modProfileCreateEmpty = false;
+          std::snprintf(state.modProfileNameBuffer, sizeof(state.modProfileNameBuffer), "%s (Copy)",
+              activeProfile.name.utf8Ptr());
+          requestCreateProfilePopup = true;
+        }
+        sameLineIfNextFits(imguiButtonWidth(launcherText("modManager.renamePack", "Rename").utf8Ptr()));
+        if (ImGui::Button(launcherText("modManager.renamePack", "Rename").utf8Ptr())) {
+          std::snprintf(state.modProfileNameBuffer, sizeof(state.modProfileNameBuffer), "%s",
+              activeProfile.name.utf8Ptr());
+          requestRenameProfilePopup = true;
+        }
+        sameLineIfNextFits(imguiButtonWidth(launcherText("modManager.deletePack", "Delete Pack").utf8Ptr()));
+        ImGui::BeginDisabled(state.modProfiles.size() <= 1);
+        if (ImGui::Button(launcherText("modManager.deletePack", "Delete Pack").utf8Ptr()))
+          requestDeleteProfilePopup = true;
+        ImGui::EndDisabled();
+
+        // Active pack cache status & quick actions
+        uint64_t packCacheBytes = modProfileCacheSizeBytes(activeProfile.id);
+        uint64_t allCacheBytes = totalModCacheBytes();
+        if (!m_perfCompiledModCache) {
+          ImGui::TextDisabled("%s: %s", launcherText("modManager.cacheStatusLabel", "Pack Cache").utf8Ptr(),
+              launcherText("modManager.cacheDisabled", "Disabled in Settings").utf8Ptr());
+        } else if (packCacheBytes > 0) {
+          ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.55f, 1.0f), "%s: %s (%s)",
+              launcherText("modManager.cacheStatusLabel", "Pack Cache").utf8Ptr(),
+              launcherText("modManager.cacheReady", "Compiled & Ready").utf8Ptr(),
+              formatCacheSizeMB(packCacheBytes).utf8Ptr());
+        } else {
+          ImGui::TextColored(ImVec4(1.0f, 0.82f, 0.40f, 1.0f), "%s: %s",
+              launcherText("modManager.cacheStatusLabel", "Pack Cache").utf8Ptr(),
+              launcherText("modManager.cachePending", "Will compile on first launch").utf8Ptr());
+        }
+
+        if (ImGui::Button(launcherText("modManager.enableAll", "Enable All").utf8Ptr())) {
+          activeProfile.disabledMods.clear();
+          persistLauncherState(state);
+        }
+        sameLineIfNextFits(imguiButtonWidth(launcherText("modManager.disableAll", "Disable All").utf8Ptr()));
+        if (ImGui::Button(launcherText("modManager.disableAll", "Disable All").utf8Ptr())) {
+          for (auto const& mod : state.modEntries)
+            activeProfile.disabledMods.add(mod.displayName);
+          persistLauncherState(state);
+        }
+        sameLineIfNextFits(imguiButtonWidth(launcherText("modManager.clearPackCache", "Clear Pack Cache").utf8Ptr()));
+        ImGui::BeginDisabled(packCacheBytes == 0);
+        if (ImGui::Button(launcherText("modManager.clearPackCache", "Clear Pack Cache").utf8Ptr())) {
+          clearModProfileCache(activeProfile.id);
+          state.lastStatus = launcherText("status.packCacheCleared", "Cleared compiled cache for the active Mod Pack.");
+          state.lastError.clear();
+        }
+        ImGui::EndDisabled();
+        String clearAllLabel = strf("{} ({})", launcherText("modManager.clearAllCaches", "Clear All Caches"), formatCacheSizeMB(allCacheBytes));
+        sameLineIfNextFits(imguiButtonWidth(clearAllLabel.utf8Ptr()));
+        ImGui::BeginDisabled(allCacheBytes == 0);
+        if (ImGui::Button(clearAllLabel.utf8Ptr())) {
+          clearAllModCaches();
+          state.lastStatus = launcherText("status.allModCachesCleared", "Cleared all compiled mod caches.");
+          state.lastError.clear();
+        }
+        ImGui::EndDisabled();
+      }
+      ImGui::Separator();
 
       ImGui::InputTextWithHint("##modsearch", launcherText("modManager.searchHint", "Search mods...").utf8Ptr(), state.modSearchBuffer, sizeof(state.modSearchBuffer));
       ImGui::Checkbox(launcherText("modManager.showPakMods", "Show .pak mods").utf8Ptr(), &state.modShowPackedPaks);
@@ -3759,8 +4833,15 @@ private:
         persistLauncherState(state);
       ImGui::TextWrapped("%s", launcherText("modManager.osbmTweaksHint", "Larger mobile HUD and quick menu. Enabled by default; changes apply next launch. Touch artwork remains available when disabled.").utf8Ptr());
       ImGui::Separator();
-      ImGui::Text("%s: %u", launcherText("modManager.installedModsLabel", "Installed mods").utf8Ptr(), (unsigned)state.modEntries.size());
-      float modListHeight = std::max(180.0f, ImGui::GetContentRegionAvail().y - 90.0f);
+      auto& currentProfile = activeModProfile(state);
+      size_t enabledMods = countEnabledMods(state);
+      ImGui::Text("%s: %u / %u (%s)",
+          launcherText("modManager.installedModsLabel", "Installed mods").utf8Ptr(),
+          (unsigned)enabledMods,
+          (unsigned)state.modEntries.size(),
+          launcherText("modManager.enabledSuffix", "enabled").utf8Ptr());
+      float uiScale = launcherEffectiveUiScale();
+      float modListHeight = std::max(180.0f * uiScale, ImGui::GetContentRegionAvail().y - 90.0f * uiScale);
       if (ImGui::BeginChild("ModManagerList", ImVec2(0.0f, modListHeight), true, ImGuiWindowFlags_AlwaysVerticalScrollbar)) {
         for (auto const& mod : state.modEntries) {
           if (mod.isPackedPak && !state.modShowPackedPaks)
@@ -3772,13 +4853,27 @@ private:
 
           shownMods++;
           ImGui::PushID(mod.path.utf8Ptr());
-          ImGui::TextUnformatted(mod.displayName.utf8Ptr());
-          sameLineIfNextFits(ImGui::CalcTextSize(mod.isDirectory ? "[folder]" : "[.pak]").x);
-          ImGui::TextDisabled("[%s]", mod.isDirectory ? launcherText("modManager.typeFolder", "folder").utf8Ptr() : ".pak");
-          sameLineIfNextFits(imguiButtonWidth(launcherText("common.delete", "Delete").utf8Ptr(), ImVec2(90.0f, 0.0f)));
-          if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + 90.0f <= ImGui::GetWindowPos().x + ImGui::GetContentRegionMax().x)
-            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowWidth() - 110.0f));
-          if (ImGui::Button(launcherText("common.delete", "Delete").utf8Ptr(), ImVec2(90.0f, 0.0f))) {
+          bool enabled = !currentProfile.disabledMods.contains(mod.displayName);
+          if (ImGui::Checkbox("##mod_enabled", &enabled)) {
+            if (enabled)
+              currentProfile.disabledMods.remove(mod.displayName);
+            else
+              currentProfile.disabledMods.add(mod.displayName);
+            persistLauncherState(state);
+          }
+          ImGui::SameLine();
+          if (enabled)
+            ImGui::TextUnformatted(mod.displayName.utf8Ptr());
+          else
+            ImGui::TextDisabled("%s", mod.displayName.utf8Ptr());
+          String typeTag = strf("[{}]", mod.isDirectory ? launcherText("modManager.typeFolder", "folder") : String(".pak"));
+          sameLineIfNextFits(ImGui::CalcTextSize(typeTag.utf8Ptr()).x);
+          ImGui::TextDisabled("%s", typeTag.utf8Ptr());
+          float delBtnW = 90.0f * uiScale;
+          sameLineIfNextFits(imguiButtonWidth(launcherText("common.delete", "Delete").utf8Ptr(), ImVec2(delBtnW, 0.0f)));
+          if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + delBtnW <= ImGui::GetWindowPos().x + ImGui::GetContentRegionMax().x)
+            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowWidth() - 110.0f * uiScale));
+          if (ImGui::Button(launcherText("common.delete", "Delete").utf8Ptr(), ImVec2(delBtnW, 0.0f))) {
             state.pendingDeletePath = mod.path;
             state.pendingDeleteName = mod.displayName;
             state.pendingDeleteIsDirectory = mod.isDirectory;
@@ -3797,13 +4892,92 @@ private:
       ImGui::EndChild();
       ImGui::EndChild();
 
+      if (requestCreateProfilePopup)
+        ImGui::OpenPopup(launcherText("modManager.createPackTitle", "Create Mod Pack").utf8Ptr());
+      if (requestRenameProfilePopup)
+        ImGui::OpenPopup(launcherText("modManager.renamePackTitle", "Rename Mod Pack").utf8Ptr());
+      if (requestDeleteProfilePopup)
+        ImGui::OpenPopup(launcherText("modManager.deletePackTitle", "Delete Mod Pack?").utf8Ptr());
       if (requestDeletePopup)
         ImGui::OpenPopup(launcherText("modManager.deletePopupTitle", "Delete Mod?").utf8Ptr());
+
+      if (ImGui::BeginPopupModal(launcherText("modManager.createPackTitle", "Create Mod Pack").utf8Ptr(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextWrapped("%s", launcherText("modManager.packNamePrompt", "Enter a name for the Mod Pack:").utf8Ptr());
+        ImGui::SetNextItemWidth(280.0f * uiScale);
+        ImGui::InputText("##new_pack_name", state.modProfileNameBuffer, sizeof(state.modProfileNameBuffer));
+        ImGui::Checkbox(launcherText("modManager.createPackStartEmpty", "Start empty (all mods disabled)").utf8Ptr(), &state.modProfileCreateEmpty);
+        if (ImGui::Button(launcherText("common.create", "Create").utf8Ptr(), ImVec2(140.0f * uiScale, 0.0f))) {
+          String newName = String(state.modProfileNameBuffer).trim();
+          if (newName.empty())
+            newName = strf("{} {}", launcherText("modManager.newPackDefaultPrefix", "Mod Pack"), (unsigned)(state.modProfiles.size() + 1));
+          LauncherModProfile created;
+          created.id = createUniqueModProfileId(state, newName);
+          created.name = newName;
+          if (state.modProfileCreateEmpty) {
+            for (auto const& mod : state.modEntries)
+              created.disabledMods.add(mod.displayName);
+          } else {
+            created.disabledMods = activeModProfileConst(state).disabledMods;
+          }
+          state.activeModProfileId = created.id;
+          state.modProfiles.append(std::move(created));
+          persistLauncherState(state);
+          state.lastStatus = launcherText("status.modPackCreated", "Created Mod Pack '{name}'.").replace("{name}", newName);
+          state.lastError.clear();
+          ImGui::CloseCurrentPopup();
+        }
+        sameLineIfNextFits(imguiButtonWidth(launcherText("common.cancel", "Cancel").utf8Ptr(), ImVec2(140.0f * uiScale, 0.0f)));
+        if (ImGui::Button(launcherText("common.cancel", "Cancel").utf8Ptr(), ImVec2(140.0f * uiScale, 0.0f)))
+          ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+      }
+
+      if (ImGui::BeginPopupModal(launcherText("modManager.renamePackTitle", "Rename Mod Pack").utf8Ptr(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextWrapped("%s", launcherText("modManager.packNamePrompt", "Enter a name for the Mod Pack:").utf8Ptr());
+        ImGui::SetNextItemWidth(280.0f * uiScale);
+        ImGui::InputText("##rename_pack_name", state.modProfileNameBuffer, sizeof(state.modProfileNameBuffer));
+        if (ImGui::Button(launcherText("common.save", "Save").utf8Ptr(), ImVec2(140.0f * uiScale, 0.0f))) {
+          String newName = String(state.modProfileNameBuffer).trim();
+          if (!newName.empty()) {
+            activeModProfile(state).name = newName;
+            persistLauncherState(state);
+            state.lastStatus = launcherText("status.modPackRenamed", "Renamed Mod Pack to '{name}'.").replace("{name}", newName);
+            state.lastError.clear();
+          }
+          ImGui::CloseCurrentPopup();
+        }
+        sameLineIfNextFits(imguiButtonWidth(launcherText("common.cancel", "Cancel").utf8Ptr(), ImVec2(140.0f * uiScale, 0.0f)));
+        if (ImGui::Button(launcherText("common.cancel", "Cancel").utf8Ptr(), ImVec2(140.0f * uiScale, 0.0f)))
+          ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+      }
+
+      if (ImGui::BeginPopupModal(launcherText("modManager.deletePackTitle", "Delete Mod Pack?").utf8Ptr(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        auto const& doomed = activeModProfileConst(state);
+        ImGui::TextWrapped("%s", launcherText("modManager.deletePackConfirm", "Delete Mod Pack '{name}' and its compiled cache? Installed mod files are NOT deleted.").replace("{name}", doomed.name).utf8Ptr());
+        if (ImGui::Button(launcherText("common.delete", "Delete").utf8Ptr(), ImVec2(140.0f * uiScale, 0.0f))) {
+          if (state.modProfiles.size() > 1) {
+            String doomedId = doomed.id;
+            String doomedName = doomed.name;
+            clearModProfileCache(doomedId);
+            state.modProfiles.filter([&](LauncherModProfile const& p) { return p.id != doomedId; });
+            ensureValidModProfiles(state);
+            persistLauncherState(state);
+            state.lastStatus = launcherText("status.modPackDeleted", "Deleted Mod Pack '{name}'.").replace("{name}", doomedName);
+            state.lastError.clear();
+          }
+          ImGui::CloseCurrentPopup();
+        }
+        sameLineIfNextFits(imguiButtonWidth(launcherText("common.cancel", "Cancel").utf8Ptr(), ImVec2(140.0f * uiScale, 0.0f)));
+        if (ImGui::Button(launcherText("common.cancel", "Cancel").utf8Ptr(), ImVec2(140.0f * uiScale, 0.0f)))
+          ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+      }
 
       if (ImGui::BeginPopupModal(launcherText("modManager.deletePopupTitle", "Delete Mod?").utf8Ptr(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextWrapped("%s", launcherText("modManager.deleteConfirm", "Delete mod '{name}'?").replace("{name}", state.pendingDeleteName).utf8Ptr());
         ImGui::TextWrapped("%s", launcherText("modManager.deleteWarning", "This removes it from the game's internal mods directory.").utf8Ptr());
-        if (ImGui::Button(launcherText("common.delete", "Delete").utf8Ptr(), ImVec2(140.0f, 0.0f))) {
+        if (ImGui::Button(launcherText("common.delete", "Delete").utf8Ptr(), ImVec2(140.0f * uiScale, 0.0f))) {
           runLauncherAction("Delete mod", [&]() {
             if (!state.pendingDeletePath.empty()) {
               if (state.pendingDeleteIsDirectory)
@@ -3820,8 +4994,8 @@ private:
           state.pendingDeleteIsDirectory = false;
           ImGui::CloseCurrentPopup();
         }
-        sameLineIfNextFits(imguiButtonWidth(launcherText("common.cancel", "Cancel").utf8Ptr(), ImVec2(140.0f, 0.0f)));
-        if (ImGui::Button(launcherText("common.cancel", "Cancel").utf8Ptr(), ImVec2(140.0f, 0.0f))) {
+        sameLineIfNextFits(imguiButtonWidth(launcherText("common.cancel", "Cancel").utf8Ptr(), ImVec2(140.0f * uiScale, 0.0f)));
+        if (ImGui::Button(launcherText("common.cancel", "Cancel").utf8Ptr(), ImVec2(140.0f * uiScale, 0.0f))) {
           state.pendingDeletePath.clear();
           state.pendingDeleteName.clear();
           state.pendingDeleteIsDirectory = false;
@@ -4009,6 +5183,44 @@ private:
       ImGui::EndDisabled();
 
       ImGui::Separator();
+      {
+        auto const& activePack = activeModProfileConst(state);
+        ImGui::SetNextItemWidth(std::min(340.0f * launcherEffectiveUiScale(), ImGui::GetContentRegionAvail().x));
+        if (ImGui::BeginCombo(launcherText("launcher.modPack", "Mod Pack").utf8Ptr(), activePack.name.utf8Ptr())) {
+          for (auto const& profile : state.modProfiles) {
+            bool selected = (profile.id == state.activeModProfileId);
+            if (ImGui::Selectable(strf("{}##main_pack_{}", profile.name, profile.id).c_str(), selected)) {
+              state.activeModProfileId = profile.id;
+              persistLauncherState(state);
+            }
+            if (selected)
+              ImGui::SetItemDefaultFocus();
+          }
+          ImGui::EndCombo();
+        }
+        size_t enabledCount = countEnabledMods(state);
+        uint64_t packCacheBytes = modProfileCacheSizeBytes(activePack.id);
+        if (!m_perfCompiledModCache) {
+          ImGui::TextDisabled("%s: %u / %u  |  %s: %s",
+              launcherText("launcher.enabledModsLabel", "Mods").utf8Ptr(),
+              (unsigned)enabledCount, (unsigned)state.modEntries.size(),
+              launcherText("modManager.cacheStatusLabel", "Cache").utf8Ptr(),
+              launcherText("modManager.cacheDisabled", "Disabled").utf8Ptr());
+        } else if (packCacheBytes > 0) {
+          ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.55f, 1.0f), "%s: %u / %u  |  %s: %s (%s)",
+              launcherText("launcher.enabledModsLabel", "Mods").utf8Ptr(),
+              (unsigned)enabledCount, (unsigned)state.modEntries.size(),
+              launcherText("modManager.cacheStatusLabel", "Cache").utf8Ptr(),
+              launcherText("modManager.cacheReady", "Compiled & Ready").utf8Ptr(),
+              formatCacheSizeMB(packCacheBytes).utf8Ptr());
+        } else {
+          ImGui::TextColored(ImVec4(1.0f, 0.82f, 0.40f, 1.0f), "%s: %u / %u  |  %s: %s",
+              launcherText("launcher.enabledModsLabel", "Mods").utf8Ptr(),
+              (unsigned)enabledCount, (unsigned)state.modEntries.size(),
+              launcherText("modManager.cacheStatusLabel", "Cache").utf8Ptr(),
+              launcherText("modManager.cachePending", "Will compile on first launch").utf8Ptr());
+        }
+      }
       ImGui::TextWrapped("%s: %s", launcherText("launcher.modsDirectoryLabel", "Current mods directory").utf8Ptr(), modsPath.utf8Ptr());
       if (ImGui::Button(launcherText("launcher.modManager", "Mod Manager").utf8Ptr())) {
         state.modManagerOpen = true;
@@ -4125,12 +5337,20 @@ private:
         }}
       }},
       {"touch", JsonObject{
-        {"layout", state.touchConfig.revamped ? "revamped" : "legacy"},
+        {"layout", touchLayoutName(state.touchLayout)},
         {"enabled", state.touchConfig.enabled},
         {"directTouchGestures", state.touchConfig.directTouchGestures},
         {"directTouchGestureMode", directTouchGestureModeName(state.touchConfig.directTouchGestureMode)},
         {"directTouchSingleAction", jsonFromTouchAction(state.touchConfig.directTouchSingleAction)},
         {"directTouchTwoFingerAction", jsonFromTouchAction(state.touchConfig.directTouchTwoFingerAction)},
+        {"touchpadSensitivity", state.touchConfig.touchpadSensitivity},
+        {"touchpadAcceleration", state.touchConfig.touchpadAcceleration},
+        {"touchpadRightZoneOnly", state.touchConfig.touchpadRightZoneOnly},
+        {"touchCursorOffsetY", state.touchConfig.touchCursorOffsetY},
+        {"enhancedAimReticle", state.touchConfig.enhancedAimReticle},
+        {"floatingJoysticks", state.touchConfig.floatingJoysticks},
+        {"aimStickAutoFireThreshold", state.touchConfig.aimStickAutoFireThreshold},
+        {"directionalAimRadiusScale", state.touchConfig.directionalAimRadiusScale},
         {"joystickAimCursorEnabled", state.touchConfig.joystickAimCursorEnabled},
         {"gyroEnabled", state.touchConfig.gyroEnabled},
         {"opacity", state.touchConfig.opacity},
@@ -4140,14 +5360,48 @@ private:
         {"gyroSensitivity", state.touchConfig.gyroSensitivity},
         {"gyroInvertX", state.touchConfig.gyroInvertX},
         {"gyroInvertY", state.touchConfig.gyroInvertY},
-        {"elements", jsonFromTouchElements(state.touchConfig.revamped ? state.legacyTouchElements : state.touchElements)},
-        {"revampedElements", jsonFromTouchElements(state.touchConfig.revamped ? state.touchElements : state.revampedTouchElements)}
+        {"tapToInteract", state.touchConfig.tapToInteract},
+        {"autoAimAssist", state.touchConfig.autoAimAssist},
+        {"autoAimMigratedV2", true},
+        {"autoAimRange", state.touchConfig.autoAimRange},
+        {"autoTurnWithMovement", state.touchConfig.autoTurnWithMovement},
+        {"autoAttackOnLock", state.touchConfig.autoAttackOnLock},
+        {"pauseOnInventory", false},
+        {"hideTopRightHud", state.touchConfig.hideTopRightHud},
+        {"hideTopRightMigratedV2", true},
+        {"hapticsEnabled", state.touchConfig.hapticsEnabled},
+        {"hapticStrength", state.touchConfig.hapticStrength},
+        {"hapticStrengthMigratedV2", true},
+        {"elements", jsonFromTouchElements(state.touchLayout == MobileTouchLayout::Legacy ? state.touchElements : state.legacyTouchElements)},
+        {"revampedElements", jsonFromTouchElements(state.touchLayout == MobileTouchLayout::Revamped ? state.touchElements : state.revampedTouchElements)},
+        {"tabletElements", jsonFromTouchElements(state.touchLayout == MobileTouchLayout::Tablet ? state.touchElements : state.tabletTouchElements)}
       }},
       {"performance", JsonObject{
         {"simRate", m_perfSimRate},
         {"fpsCap", m_perfFpsCap},
         {"assetCacheMB", m_perfAssetCacheMB},
-        {"smallTextureAtlas", m_perfSmallTextureAtlas}
+        {"smallTextureAtlas", m_perfSmallTextureAtlas},
+        {"compiledModCache", m_perfCompiledModCache},
+        {"keepStartupCacheInRam", m_perfKeepStartupCacheInRam}
+      }},
+      {"mods", JsonObject{
+        {"activeProfileId", state.activeModProfileId},
+        {"profiles", [&]() {
+          JsonArray arr;
+          for (auto const& profile : state.modProfiles) {
+            JsonArray disabledArr;
+            StringList disabledSorted(profile.disabledMods.begin(), profile.disabledMods.end());
+            disabledSorted.sort();
+            for (auto const& d : disabledSorted)
+              disabledArr.append(d);
+            arr.append(JsonObject{
+              {"id", profile.id},
+              {"name", profile.name},
+              {"disabledMods", std::move(disabledArr)}
+            });
+          }
+          return arr;
+        }()}
       }},
       {"display", JsonObject{
         {"fullscreenRender", m_fullscreenRender}
@@ -4161,8 +5415,12 @@ private:
       }}
     };
 
-    if (auto configService = m_platformServices->launchConfigService())
+    syncMobileTouchBridgeState(state.touchConfig);
+    syncMobileTouchElementsBridgeState(state.touchElements);
+    if (auto configService = m_platformServices->launchConfigService()) {
+      std::lock_guard<std::mutex> lock(g_mobileLaunchConfigWriteMutex);
       configService->saveLauncherConfig(config);
+    }
   }
 
   bool prepareBootConfig(LauncherState const& state, String& errorMessage) {
@@ -4206,20 +5464,42 @@ private:
 #endif
 
     unsigned hwThreads = std::max(1u, std::thread::hardware_concurrency());
+#ifdef STAR_SYSTEM_ANDROID
+    unsigned workerPoolSize = std::clamp(hwThreads / 2u, 2u, 4u);
+#else
     unsigned workerPoolSize = std::min(hwThreads, 2u);
+#endif
+
+    auto const& activeProfile = activeModProfileConst(state);
+    JsonArray assetSources;
+    assetSources.append(state.packedPakPath);
+    assetSources.append(File::relativeTo(bundledAssetsRoot, "opensb"));
+    if (state.osbmTweaksEnabled)
+      assetSources.append(File::relativeTo(bundledAssetsRoot, "osbm"));
+    for (auto const& mod : scanInstalledMods(modsPath)) {
+      if (!activeProfile.disabledMods.contains(mod.displayName))
+        assetSources.append(mod.path);
+    }
+
+    JsonObject assetsSettingsObj{
+      {"skipDigest", true},
+      {"skipPreload", true},
+      {"digestIgnore", JsonArray{".*"}},
+      {"workerPoolSize", workerPoolSize},
+      {"memoryLimitMB", m_perfAssetCacheMB},
+      {"assetTimeToLive", m_perfKeepStartupCacheInRam ? 300 : 30},
+      {"keepCompiledCacheInRam", m_perfCompiledModCache && m_perfKeepStartupCacheInRam}
+    };
+    if (m_perfCompiledModCache) {
+      File::makeDirectoryRecursive(modCacheDirectoryPath());
+      assetsSettingsObj["compiledCachePath"] = modProfileCacheFilePath(activeProfile.id);
+    }
 
     Json bootConfig = JsonObject{
-      {"assetDirectories", JsonArray{modsPath}},
-      {"assetSources", state.osbmTweaksEnabled
-          ? JsonArray{state.packedPakPath, File::relativeTo(bundledAssetsRoot, "opensb"), File::relativeTo(bundledAssetsRoot, "osbm")}
-          : JsonArray{state.packedPakPath, File::relativeTo(bundledAssetsRoot, "opensb")}},
-      {"assetsSettings", JsonObject{
-        {"skipDigest", true},
-        {"skipPreload", true},
-        {"digestIgnore", JsonArray{".*"}},
-        {"workerPoolSize", workerPoolSize},
-        {"memoryLimitMB", m_perfAssetCacheMB}
-      }},
+      {"assetDirectories", JsonArray{}},
+      {"assetSources", std::move(assetSources)},
+      {"assetsSettings", std::move(assetsSettingsObj)},
+      {"keepAssetCacheAfterLoad", m_perfKeepStartupCacheInRam},
       {"storageDirectory", m_storageRoot},
       {"logDirectory", File::relativeTo(m_storageRoot, "logs")},
       {"controllerInput", false},
@@ -4227,11 +5507,20 @@ private:
         {"controllerInput", false},
         {"mobile", JsonObject{
           {"touchControls", JsonObject{
+            {"layout", touchLayoutName(state.touchLayout)},
             {"enabled", state.touchConfig.enabled},
             {"directTouchGestures", state.touchConfig.directTouchGestures},
             {"directTouchGestureMode", directTouchGestureModeName(state.touchConfig.directTouchGestureMode)},
             {"directTouchSingleAction", jsonFromTouchAction(state.touchConfig.directTouchSingleAction)},
             {"directTouchTwoFingerAction", jsonFromTouchAction(state.touchConfig.directTouchTwoFingerAction)},
+            {"touchpadSensitivity", state.touchConfig.touchpadSensitivity},
+            {"touchpadAcceleration", state.touchConfig.touchpadAcceleration},
+            {"touchpadRightZoneOnly", state.touchConfig.touchpadRightZoneOnly},
+            {"touchCursorOffsetY", state.touchConfig.touchCursorOffsetY},
+            {"enhancedAimReticle", state.touchConfig.enhancedAimReticle},
+            {"floatingJoysticks", state.touchConfig.floatingJoysticks},
+            {"aimStickAutoFireThreshold", state.touchConfig.aimStickAutoFireThreshold},
+            {"directionalAimRadiusScale", state.touchConfig.directionalAimRadiusScale},
             {"joystickAimCursorEnabled", state.touchConfig.joystickAimCursorEnabled},
             {"gyroEnabled", state.touchConfig.gyroEnabled},
             {"opacity", state.touchConfig.opacity},
@@ -4241,6 +5530,15 @@ private:
             {"gyroSensitivity", state.touchConfig.gyroSensitivity},
             {"gyroInvertX", state.touchConfig.gyroInvertX},
             {"gyroInvertY", state.touchConfig.gyroInvertY},
+            {"tapToInteract", state.touchConfig.tapToInteract},
+            {"autoAimAssist", state.touchConfig.autoAimAssist},
+            {"autoAimRange", state.touchConfig.autoAimRange},
+            {"autoTurnWithMovement", state.touchConfig.autoTurnWithMovement},
+            {"autoAttackOnLock", state.touchConfig.autoAttackOnLock},
+            {"pauseOnInventory", state.touchConfig.pauseOnInventory},
+            {"hideTopRightHud", state.touchConfig.hideTopRightHud},
+            {"hapticsEnabled", state.touchConfig.hapticsEnabled},
+            {"hapticStrength", state.touchConfig.hapticStrength},
             {"elements", jsonFromTouchElements(state.touchElements)},
             {"invertLook", false}
           }},
@@ -4371,6 +5669,48 @@ private:
       m_touchAdapter->setHudVisibilityHandler([](bool visible) {
         g_mobileHudVisibilityRequest.store(visible ? 1 : -1, std::memory_order_relaxed);
       });
+      m_touchAdapter->setPauseToggleHandler([]() {
+        std::function<void()> cb;
+        {
+          std::lock_guard<std::mutex> lock(g_mobileCallbackMutex);
+          cb = g_mobilePauseToggleCallback;
+        }
+        if (cb)
+          cb();
+      });
+      m_touchAdapter->setManipulatorWheelHandler([](bool open, bool confirm, bool cancel, Vec2F const& dir, Vec2F const& anchor) {
+        std::function<void(bool, bool, bool, Vec2F const&, Vec2F const&)> cb;
+        {
+          std::lock_guard<std::mutex> lock(g_mobileCallbackMutex);
+          cb = g_mobileManipulatorWheelCallback;
+        }
+        if (cb)
+          cb(open, confirm, cancel, dir, anchor);
+      });
+      m_touchAdapter->setHapticHandler([](int durationMs, int scaledAmp) {
+#ifdef STAR_SYSTEM_ANDROID
+        AndroidFileAccessBridge::triggerHaptic(durationMs, scaledAmp);
+#else
+        _unused(durationMs);
+        _unused(scaledAmp);
+#endif
+      });
+      m_touchAdapter->setHudHitTest([](Vec2F const& pos) -> bool {
+        std::function<bool(Vec2F const&)> cb;
+        {
+          std::lock_guard<std::mutex> lock(g_mobileCallbackMutex);
+          cb = g_mobileHudHitTestCallback;
+        }
+        return cb ? cb(pos) : false;
+      });
+      m_touchAdapter->setInteractTapHandler([](Vec2F const& pos) -> bool {
+        std::function<bool(Vec2F const&)> cb;
+        {
+          std::lock_guard<std::mutex> lock(g_mobileCallbackMutex);
+          cb = g_mobileInteractTapCallback;
+        }
+        return cb ? cb(pos) : false;
+      });
       m_touchAdapter->setTextureLoader([this](String const& path) -> uintptr_t {
         if (auto texture = launcherTexture(path))
           return texture->textureId;
@@ -4382,7 +5722,8 @@ private:
       if (auto configService = m_platformServices->launchConfigService()) {
         auto cfg = configService->loadLauncherConfig();
         MobileTouchConfig touch;
-        touch.revamped = cfg.queryString("touch.layout", "revamped") != "legacy";
+        MobileTouchLayout touchLayout = touchLayoutFromName(cfg.queryString("touch.layout", "revamped"));
+        syncTouchLayout(touch, touchLayout);
         // Defaults must match loadLauncherState (see the same #if there): the
         // launcher persists these into the config this reads back.
 #if defined(STAR_SYSTEM_ANDROID) || defined(STAR_SYSTEM_IOS)
@@ -4400,6 +5741,14 @@ private:
             cfg.query("touch.directTouchSingleAction", jsonFromTouchAction(touch.directTouchSingleAction)), touch.directTouchSingleAction);
         touch.directTouchTwoFingerAction = touchActionFromJson(
             cfg.query("touch.directTouchTwoFingerAction", jsonFromTouchAction(touch.directTouchTwoFingerAction)), touch.directTouchTwoFingerAction);
+        touch.touchpadSensitivity = cfg.queryFloat("touch.touchpadSensitivity", 1.0f);
+        touch.touchpadAcceleration = cfg.queryFloat("touch.touchpadAcceleration", 0.0f);
+        touch.touchpadRightZoneOnly = cfg.queryBool("touch.touchpadRightZoneOnly", false);
+        touch.touchCursorOffsetY = cfg.queryFloat("touch.touchCursorOffsetY", 0.0f);
+        touch.enhancedAimReticle = cfg.queryBool("touch.enhancedAimReticle", false);
+        touch.floatingJoysticks = cfg.queryBool("touch.floatingJoysticks", false);
+        touch.aimStickAutoFireThreshold = cfg.queryFloat("touch.aimStickAutoFireThreshold", 0.0f);
+        touch.directionalAimRadiusScale = cfg.queryFloat("touch.directionalAimRadiusScale", 1.0f);
         touch.joystickAimCursorEnabled = cfg.queryBool("touch.joystickAimCursorEnabled", true);
         touch.gyroEnabled = cfg.queryBool("touch.gyroEnabled", false);
         if (!platformGyroAvailable())
@@ -4411,8 +5760,32 @@ private:
         touch.gyroSensitivity = cfg.queryFloat("touch.gyroSensitivity", 1.0f);
         touch.gyroInvertX = cfg.queryBool("touch.gyroInvertX", false);
         touch.gyroInvertY = cfg.queryBool("touch.gyroInvertY", false);
+        bool tabletDefaults = (touchLayout == MobileTouchLayout::Tablet);
+        bool modernDefaults = (touchLayout != MobileTouchLayout::Legacy);
+        touch.tapToInteract = cfg.queryBool("touch.tapToInteract", tabletDefaults);
+        bool autoAimMigrated = cfg.queryBool("touch.autoAimMigratedV2", false);
+        touch.autoAimAssist = autoAimMigrated
+            ? cfg.queryBool("touch.autoAimAssist", modernDefaults)
+            : modernDefaults;
+        touch.autoAimRange = cfg.queryFloat("touch.autoAimRange", 16.0f);
+        touch.autoTurnWithMovement = cfg.queryBool("touch.autoTurnWithMovement", tabletDefaults);
+        touch.autoAttackOnLock = cfg.queryBool("touch.autoAttackOnLock", tabletDefaults);
+        touch.pauseOnInventory = false;
+        bool hideTopRightDefault = (touchLayout != MobileTouchLayout::Legacy);
+        bool hideTopRightMigrated = cfg.queryBool("touch.hideTopRightMigratedV2", false);
+        touch.hideTopRightHud = hideTopRightMigrated
+            ? cfg.queryBool("touch.hideTopRightHud", hideTopRightDefault)
+            : hideTopRightDefault;
+        touch.hapticsEnabled = cfg.queryBool("touch.hapticsEnabled", true);
+        bool hapticMigrated = cfg.queryBool("touch.hapticStrengthMigratedV2", false);
+        touch.hapticStrength = std::clamp(
+            hapticMigrated ? cfg.queryFloat("touch.hapticStrength", 1.25f) : std::max(1.25f, cfg.queryFloat("touch.hapticStrength", 1.25f)),
+            0.25f, 3.0f);
+        syncMobileTouchBridgeState(touch);
         m_touchAdapter->setConfig(touch);
-        m_touchAdapter->setElements(touchElementsFromConfig(cfg));
+        auto loadedElements = touchElementsFromConfig(cfg);
+        syncMobileTouchElementsBridgeState(loadedElements);
+        m_touchAdapter->setElements(std::move(loadedElements));
         syncGyroSensor(touch.gyroEnabled);
         MobileGamepadConfig gamepadConfig = gamepadConfigFromConfig(cfg);
         // touch is the single source of truth for this setting -- see
@@ -4444,6 +5817,12 @@ private:
   }
 
   void renderStartupScreen(String const& status) {
+    if (m_launcherFontAtlasDirty) {
+      m_launcherFontAtlasDirty = false;
+      reloadLauncherFontAtlas();
+      refreshImGuiScale();
+    }
+
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplSDL3_NewFrame();
     drainAndroidImGuiEditKeys();
@@ -4543,6 +5922,11 @@ private:
 
       bool overlayEnabled = m_touchAdapter && m_touchAdapter->overlayEnabled();
       if (overlayEnabled) {
+        if (m_launcherFontAtlasDirty) {
+          m_launcherFontAtlasDirty = false;
+          reloadLauncherFontAtlas();
+          refreshImGuiScale();
+        }
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         drainAndroidImGuiEditKeys();
@@ -4916,6 +6300,13 @@ private:
     m_touchAdapter->setInterfaceObstructed(g_mobileInterfaceObstructed.load(std::memory_order_relaxed));
     m_touchAdapter->setHotbarGroup(g_mobileHotbarGroup.load(std::memory_order_relaxed));
     m_touchAdapter->setFacingLeft(g_mobileFacingLeft.load(std::memory_order_relaxed));
+    m_touchAdapter->setHotbarSlot(g_mobileHotbarSlot.load(std::memory_order_relaxed));
+    MobileCombatState combatState;
+    if (gameplayActive) {
+      std::lock_guard<std::mutex> lock(g_mobileCombatStateMutex);
+      combatState = g_mobileCombatState;
+    }
+    m_touchAdapter->setCombatState(combatState);
     bool overlayEnabled = m_touchAdapter->overlayEnabled();
     bool touchInputEnabled = !gameplayActive || overlayEnabled;
     ImGuiIO* io = overlayEnabled ? &ImGui::GetIO() : nullptr;
@@ -5022,7 +6413,22 @@ private:
     syncWindowMetrics(true);
 
     updateGyroInput();
+    {
+      Vec2F snapGamePos;
+      bool doSnap = false;
+      {
+        std::lock_guard<std::mutex> lock(g_mobileCursorSnapMutex);
+        if (g_mobileCursorSnapPending) {
+          doSnap = true;
+          snapGamePos = g_mobileCursorSnapGamePos;
+          g_mobileCursorSnapPending = false;
+        }
+      }
+      if (doSnap && m_touchAdapter)
+        m_touchAdapter->snapCursorToGamePos(snapGamePos);
+    }
     m_touchAdapter->endFrame();
+    g_mobileAutoAimRuntimeActive.store(m_touchAdapter->autoAimRuntimeActive(), std::memory_order_relaxed);
     m_touchAdapter->appendGeneratedEvents(events);
     if (m_gamepadAdapter) {
       m_gamepadAdapter->endFrame();
@@ -5440,17 +6846,27 @@ private:
       return;
 
     auto& io = ImGui::GetIO();
+    float uiScale = launcherUiScale();
 #ifdef STAR_SYSTEM_IOS
     float pixelScale = std::max(1.0f, std::round(m_displayScale));
     Vec2U canvas = gameCanvasSize();
     float shortSide = (float)std::min(canvas[0], canvas[1]) / pixelScale;
     float baseScale = std::clamp(shortSide / 900.0f, 0.85f, 1.15f);
+    float desiredPx = 18.0f * baseScale * uiScale;
+#elif defined(STAR_SYSTEM_ANDROID)
+    float density = launcherDensityScale();
+    if (m_launcherAtlasDensity > 0.0f && std::abs(density - m_launcherAtlasDensity) > 0.25f)
+      m_launcherFontAtlasDirty = true;
+    float shortSideDp = (float)std::min(m_windowSize[0], m_windowSize[1]) / std::max(1.0f, density);
+    float baseScale = std::clamp(shortSideDp / 760.0f, 0.90f, 1.15f);
+    float desiredPx = 18.0f * baseScale * density * uiScale;
 #else
     float pixelScale = std::max(1.0f, m_displayScale > 0.0f ? m_displayScale : 1.5f);
     float shortSide = (float)std::min(m_windowSize[0], m_windowSize[1]) / pixelScale;
     float baseScale = std::clamp(shortSide / 900.0f, 0.85f, 1.15f);
+    float desiredPx = 18.0f * baseScale * uiScale;
 #endif
-    io.FontGlobalScale = std::clamp(baseScale * std::clamp(m_launcherUiConfig.scale, 0.75f, 1.75f), 0.65f, 3.0f);
+    io.FontGlobalScale = std::clamp(desiredPx / std::max(1.0f, m_launcherFontBasePx), 0.5f, 3.5f);
   }
 
   ImVec2 imguiDisplaySize() const {
@@ -5573,6 +6989,10 @@ private:
   ByteArray m_launcherFontData;
   std::vector<ByteArray> m_launcherFallbackFontData;
   LauncherUiConfig m_launcherUiConfig;
+  float m_launcherFontBasePx = 18.0f;
+  float m_launcherAtlasDensity = 0.0f;
+  bool m_launcherFontAtlasDirty = false;
+  ImVector<ImWchar> m_launcherGlyphRanges;
 
   TickRateApproacher m_updateTicker{60.0f, 1.0f};
   float m_maxFrameRate = 0.0f; // 0 = unlimited
@@ -5596,6 +7016,10 @@ private:
   // partly-filled atlas pages, at the cost of more pages and more texture
   // binds per frame.
   bool m_perfSmallTextureAtlas = false;
+  // Persistent per-Mod-Pack compiled JSON cache (shader-cache style).
+  bool m_perfCompiledModCache = defaultCompiledModCache();
+  // Keep compiled mod cache & loaded startup assets warm in RAM after boot.
+  bool m_perfKeepStartupCacheInRam = defaultKeepStartupCacheInRam();
   // Fullscreen rendering ignores safe-area insets: the game fills the whole
   // panel and the notch / camera cutout may overlap content. Default OFF so
   // existing installs keep the inset (letterboxed) behavior they have today.

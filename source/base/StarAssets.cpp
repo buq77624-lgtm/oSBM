@@ -19,12 +19,18 @@
 #include "StarLexicalCast.hpp"
 #include "StarSha256.hpp"
 #include "StarDataStreamDevices.hpp"
+#include "StarWorkerPool.hpp"
+#include "StarVersion.hpp"
 #include "StarLua.hpp"
 #include "StarImageLuaBindings.hpp"
 #include "StarUtilityLuaBindings.hpp"
 
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
+#include <sys/stat.h>
+#include <thread>
 
 #if defined(STAR_SYSTEM_ANDROID)
 #include <android/log.h>
@@ -428,16 +434,56 @@ Assets::Assets(Settings settings, StringList assetSources) {
   };
 
   List<pair<String, AssetSourcePtr>> sources;
+  sources.reserve(m_assetSources.size());
 
-  for (auto& sourcePath : m_assetSources) {
+  // Open all asset sources (potentially 200+ .pak files / unpacked mod folders)
+  // in parallel before merging them in deterministic load order.
+  List<AssetSourcePtr> openedSources(m_assetSources.size());
+  List<std::exception_ptr> openErrors(m_assetSources.size());
+
+  auto openSingleSource = [&](size_t index) {
+    try {
+      auto const& sourcePath = m_assetSources[index];
+      if (File::isDirectory(sourcePath))
+        openedSources[index] = std::make_shared<DirectoryAssetSource>(sourcePath, m_settings.pathIgnore);
+      else
+        openedSources[index] = std::make_shared<PackedAssetSource>(sourcePath);
+    } catch (...) {
+      openErrors[index] = std::current_exception();
+    }
+  };
+
+  if (m_assetSources.size() >= 4) {
+    unsigned hwThreads = std::max(1u, std::thread::hardware_concurrency());
+#if defined(STAR_SYSTEM_SWITCH)
+    unsigned openThreads = 2u;
+#else
+    unsigned openThreads = std::clamp(hwThreads, 2u, 6u);
+#endif
+    openThreads = std::min<unsigned>(openThreads, (unsigned)m_assetSources.size());
+    setMobileStartupStatus(strf("Opening {} asset sources ({} threads)...", m_assetSources.size(), openThreads));
+    auto openStart = Time::monotonicTime();
+    WorkerPool openPool("Assets::openSources", openThreads);
+    List<WorkerPoolHandle> handles;
+    handles.reserve(m_assetSources.size());
+    for (size_t i = 0; i < m_assetSources.size(); ++i)
+      handles.append(openPool.addWork([&, i]() { openSingleSource(i); }));
+    for (auto& handle : handles)
+      handle.finish();
+    Logger::info("Assets: Opened {} asset sources in {:.2f}s ({} threads)",
+        m_assetSources.size(), Time::monotonicTime() - openStart, openThreads);
+  } else {
+    for (size_t i = 0; i < m_assetSources.size(); ++i)
+      openSingleSource(i);
+  }
+
+  for (size_t i = 0; i < m_assetSources.size(); ++i) {
+    if (openErrors[i])
+      std::rethrow_exception(openErrors[i]);
+    auto& sourcePath = m_assetSources[i];
+    auto& source = openedSources[i];
     Logger::info("Loading assets from: '{}'", sourcePath);
-    setMobileStartupStatus(strf("Loading asset source: {}", File::baseName(sourcePath)));
-    AssetSourcePtr source;
-    if (File::isDirectory(sourcePath))
-      source = std::make_shared<DirectoryAssetSource>(sourcePath, m_settings.pathIgnore);
-    else
-      source = std::make_shared<PackedAssetSource>(sourcePath);
-
+    setMobileStartupStatus(strf("Indexing asset source ({}/{}): {}", i + 1, m_assetSources.size(), File::baseName(sourcePath)));
     addSource(sourcePath, source);
     sources.append(make_pair(sourcePath, source));
 
@@ -452,6 +498,19 @@ Assets::Assets(Settings settings, StringList assetSources) {
   }
   setMobileStartupStatus("Finished asset post-load scripts...");
   STAR_ASSETS_ANDROID_LOGI("Assets: postLoad scripts complete");
+
+  if (m_settings.compiledCachePath && !m_settings.compiledCachePath->empty()) {
+    m_compiledCacheFingerprint = computeCompiledCacheFingerprint(sources);
+    setMobileStartupStatus("Checking compiled mod cache...");
+    if (loadCompiledCache(*m_settings.compiledCachePath)) {
+      setMobileStartupStatus("Loaded compiled mod cache!");
+      STAR_ASSETS_ANDROID_LOGI("Assets: compiled mod cache HIT");
+    } else {
+      m_recordingCompiledCache.store(true, std::memory_order_release);
+      setMobileStartupStatus("Compiled mod cache miss; will compile during startup...");
+      STAR_ASSETS_ANDROID_LOGI("Assets: compiled mod cache MISS (recording enabled)");
+    }
+  }
 
   if (!m_settings.skipDigest) {
     Sha256Hasher digest;
@@ -526,6 +585,15 @@ Assets::~Assets() {
 }
 
 void Assets::hotReload() const {
+  m_recordingCompiledCache.store(false, std::memory_order_release);
+  {
+    MutexLocker cacheLocker(m_compiledCacheMutex);
+    m_compiledJsonCache.reset();
+  }
+  {
+    MutexLocker stagingLocker(m_compiledStagingMutex);
+    m_compiledJsonStaging.clear();
+  }
   MutexLocker assetsLocker(m_assetsMutex);
   m_assetsCache.clear();
   m_queue.clear();
@@ -1325,12 +1393,41 @@ Json Assets::checkPatchArray(String const& path, AssetSourcePtr const& source, J
 }
 
 Json Assets::readJson(String const& path) const {
+  if (auto cache = compiledCacheSnapshot()) {
+    if (auto slice = cache->index.ptr(path)) {
+      uint64_t offset = slice->first;
+      uint32_t length = slice->second;
+      if (offset <= cache->payload.size() && length <= cache->payload.size() - offset) {
+        try {
+          DataStreamExternalBuffer ds(cache->payload.ptr() + offset, length);
+          Json cachedJson;
+          ds.read(cachedJson);
+          return cachedJson;
+        } catch (std::exception const& e) {
+          Logger::warn("Assets: Compiled cache entry '{}' failed to deserialize, falling back to source: {}", path, e.what());
+        }
+      }
+    }
+  }
+
   ByteArray streamData = read(path);
+  Json result;
   try {
-    return applyJsonPatches(inputUtf8Json(streamData.begin(), streamData.end(), JsonParseType::Top), path, m_files.get(path).patchSources);
+    result = applyJsonPatches(inputUtf8Json(streamData.begin(), streamData.end(), JsonParseType::Top), path, m_files.get(path).patchSources);
   } catch (std::exception const& e) {
     throw JsonParsingException(strf("Cannot parse json file: {}", path), e);
   }
+
+  if (m_recordingCompiledCache.load(std::memory_order_acquire)) {
+    try {
+      ByteArray encoded = DataStreamBuffer::serialize(result);
+      MutexLocker stagingLocker(m_compiledStagingMutex);
+      if (!m_compiledJsonStaging.contains(path))
+        m_compiledJsonStaging[path] = std::move(encoded);
+    } catch (...) {
+    }
+  }
+  return result;
 }
 
 Json Assets::applyJsonPatches(Json const& input, String const& path, List<pair<String, AssetSourcePtr>> patches) const {
@@ -1647,6 +1744,268 @@ shared_ptr<Assets::AssetData> Assets::postProcessAudio(shared_ptr<AssetData> con
 
 void Assets::freshen(shared_ptr<AssetData> const& asset) const {
   asset->time = Time::monotonicTime();
+}
+
+namespace {
+
+static char const CompiledCacheMagic[8] = {'S', 'B', 'M', 'C', 'A', 'C', 'H', 'E'};
+static uint32_t const CompiledCacheVersion = 1;
+
+pair<uint64_t, int64_t> statFileSizeAndMtime(String const& path) {
+#ifdef STAR_SYSTEM_WINDOWS
+  struct _stat64 st = {};
+  if (::_stat64(path.utf8Ptr(), &st) == 0)
+    return {(uint64_t)st.st_size, (int64_t)st.st_mtime};
+#else
+  struct stat st = {};
+  if (::stat(path.utf8Ptr(), &st) == 0)
+    return {(uint64_t)st.st_size, (int64_t)st.st_mtime};
+#endif
+  return {0, 0};
+}
+
+} // namespace
+
+void Assets::beginCompiledCacheSession() {
+  if (compiledCacheLoaded()) {
+    setMobileStartupStatus("Loading game databases from compiled mod cache...");
+    return;
+  }
+  if (m_settings.compiledCachePath && !m_settings.compiledCachePath->empty()) {
+    m_recordingCompiledCache.store(true, std::memory_order_release);
+    setMobileStartupStatus("Compiling mod cache (first launch)...");
+  }
+}
+
+void Assets::finishCompiledCacheSession() {
+  bool wasRecording = m_recordingCompiledCache.exchange(false, std::memory_order_acq_rel);
+  if (wasRecording && m_settings.compiledCachePath && !m_settings.compiledCachePath->empty()) {
+    saveCompiledCache(*m_settings.compiledCachePath);
+    return;
+  }
+
+  if (!m_settings.keepCompiledCacheInRam) {
+    MutexLocker locker(m_compiledCacheMutex);
+    if (m_compiledJsonCache) {
+      Logger::info("Assets: Releasing compiled mod cache from RAM ({:.1f} MB)",
+          (double)m_compiledJsonCache->payload.size() / (1024.0 * 1024.0));
+      m_compiledJsonCache.reset();
+    }
+  } else if (auto cache = compiledCacheSnapshot()) {
+    Logger::info("Assets: Keeping compiled mod cache resident in RAM ({} entries, {:.1f} MB)",
+        cache->index.size(), (double)cache->payload.size() / (1024.0 * 1024.0));
+  }
+}
+
+bool Assets::compiledCacheLoaded() const {
+  MutexLocker locker(m_compiledCacheMutex);
+  return (bool)m_compiledJsonCache;
+}
+
+shared_ptr<Assets::CompiledJsonCache const> Assets::compiledCacheSnapshot() const {
+  MutexLocker locker(m_compiledCacheMutex);
+  return m_compiledJsonCache;
+}
+
+ByteArray Assets::computeCompiledCacheFingerprint(List<pair<String, AssetSourcePtr>> const& sources) const {
+  Sha256Hasher hasher;
+  hasher.push(String("SBMCACHE_V1"));
+  hasher.push(String(OpenStarVersionString));
+  hasher.push(DataStreamBuffer::serialize((uint64_t)m_files.size()));
+  for (auto const& pattern : m_settings.pathIgnore)
+    hasher.push(pattern);
+
+  for (auto const& pair : sources) {
+    String const& sourcePath = pair.first;
+    AssetSourcePtr const& source = pair.second;
+    bool isDir = File::isDirectory(sourcePath);
+    auto meta = statFileSizeAndMtime(sourcePath);
+    auto paths = source->assetPaths();
+
+    hasher.push(sourcePath);
+    hasher.push(DataStreamBuffer::serialize((uint8_t)(isDir ? 1 : 0)));
+    hasher.push(DataStreamBuffer::serialize(meta.first));
+    hasher.push(DataStreamBuffer::serialize(meta.second));
+    hasher.push(DataStreamBuffer::serialize((uint64_t)paths.size()));
+
+    if (isDir) {
+      for (char const* metaFile : {"_metadata", ".metadata"}) {
+        auto metaPath = File::relativeTo(sourcePath, metaFile);
+        if (File::isFile(metaPath)) {
+          auto m = statFileSizeAndMtime(metaPath);
+          hasher.push(String(metaFile));
+          hasher.push(DataStreamBuffer::serialize(m.first));
+          hasher.push(DataStreamBuffer::serialize(m.second));
+        }
+      }
+      paths.sort();
+      for (auto const& assetPath : paths)
+        hasher.push(assetPath);
+    }
+  }
+
+  return hasher.compute();
+}
+
+bool Assets::loadCompiledCache(String const& cachePath) {
+  if (!File::isFile(cachePath))
+    return false;
+
+  auto startTime = Time::monotonicTime();
+  try {
+    auto file = File::open(cachePath, IOMode::Read);
+    StreamOffset totalFileSize = file->size();
+    if (totalFileSize < 32 || totalFileSize > (StreamOffset)(1024LL * 1024 * 1024)) {
+      Logger::warn("Assets: Ignoring compiled cache '{}' with unexpected size {}", cachePath, totalFileSize);
+      return false;
+    }
+
+    DataStreamIODevice ds(file);
+    char magic[8] = {};
+    ds.readData(magic, sizeof(magic));
+    if (std::memcmp(magic, CompiledCacheMagic, sizeof(magic)) != 0) {
+      Logger::info("Assets: Compiled cache '{}' has invalid header; rebuilding", cachePath);
+      return false;
+    }
+
+    uint32_t version = ds.read<uint32_t>();
+    if (version != CompiledCacheVersion) {
+      Logger::info("Assets: Compiled cache '{}' version {} != {}; rebuilding", cachePath, version, CompiledCacheVersion);
+      return false;
+    }
+
+    ByteArray storedFingerprint = ds.read<ByteArray>();
+    if (storedFingerprint != m_compiledCacheFingerprint) {
+      Logger::info("Assets: Compiled cache '{}' fingerprint mismatch (mods changed); rebuilding", cachePath);
+      return false;
+    }
+
+    uint32_t entryCount = ds.read<uint32_t>();
+    auto cache = make_shared<CompiledJsonCache>();
+    cache->index.reserve(entryCount);
+
+    for (uint32_t i = 0; i < entryCount; ++i) {
+      String path = ds.read<String>();
+      uint64_t offset = ds.read<uint64_t>();
+      uint32_t length = ds.read<uint32_t>();
+      cache->index[std::move(path)] = {offset, length};
+    }
+
+    uint64_t payloadBytes = ds.read<uint64_t>();
+    StreamOffset currentPos = ds.pos();
+    if (currentPos < 0 || (uint64_t)(totalFileSize - currentPos) != payloadBytes) {
+      Logger::warn("Assets: Compiled cache '{}' payload size mismatch; rebuilding", cachePath);
+      return false;
+    }
+
+    for (auto const& kv : cache->index) {
+      uint64_t offset = kv.second.first;
+      uint32_t length = kv.second.second;
+      if (offset > payloadBytes || length > payloadBytes - offset) {
+        Logger::warn("Assets: Compiled cache '{}' corrupt index bounds; rebuilding", cachePath);
+        return false;
+      }
+    }
+
+    cache->payload.resize((size_t)payloadBytes);
+    if (payloadBytes > 0)
+      ds.readData(cache->payload.ptr(), (size_t)payloadBytes);
+
+    {
+      MutexLocker locker(m_compiledCacheMutex);
+      m_compiledJsonCache = cache;
+    }
+
+    Logger::info("Assets: Loaded compiled mod cache '{}' ({} entries, {:.1f} MB) in {:.2f}s",
+        cachePath, cache->index.size(), (double)payloadBytes / (1024.0 * 1024.0), Time::monotonicTime() - startTime);
+    return true;
+  } catch (std::exception const& e) {
+    Logger::warn("Assets: Failed to load compiled mod cache '{}': {}", cachePath, e.what());
+    return false;
+  }
+}
+
+void Assets::saveCompiledCache(String const& cachePath) {
+  CaseInsensitiveStringMap<ByteArray> staging;
+  {
+    MutexLocker stagingLocker(m_compiledStagingMutex);
+    staging = std::move(m_compiledJsonStaging);
+    m_compiledJsonStaging.clear();
+  }
+
+  if (staging.empty())
+    return;
+
+  auto startTime = Time::monotonicTime();
+  setMobileStartupStatus(strf("Saving compiled mod cache ({} files)...", staging.size()));
+
+  try {
+    List<pair<String, ByteArray>> orderedEntries;
+    orderedEntries.reserve(staging.size());
+    for (auto& kv : staging)
+      orderedEntries.append({kv.first, std::move(kv.second)});
+    staging.clear();
+
+    DataStreamBuffer headerBuf;
+    headerBuf.writeData(CompiledCacheMagic, sizeof(CompiledCacheMagic));
+    headerBuf.write<uint32_t>(CompiledCacheVersion);
+    headerBuf.write(m_compiledCacheFingerprint);
+    headerBuf.write<uint32_t>((uint32_t)orderedEntries.size());
+
+    uint64_t payloadOffset = 0;
+    for (auto const& entry : orderedEntries) {
+      uint32_t len = (uint32_t)entry.second.size();
+      headerBuf.write(entry.first);
+      headerBuf.write<uint64_t>(payloadOffset);
+      headerBuf.write<uint32_t>(len);
+      payloadOffset += len;
+    }
+    headerBuf.write<uint64_t>(payloadOffset);
+
+    String parentDir = File::dirName(cachePath);
+    if (!parentDir.empty() && !File::isDirectory(parentDir))
+      File::makeDirectoryRecursive(parentDir);
+
+    String tmpPath = cachePath + ".tmp";
+    {
+      auto file = File::open(tmpPath, IOMode::Write | IOMode::Truncate);
+      DataStreamIODevice ds(file);
+      ds.writeData(headerBuf.ptr(), headerBuf.size());
+      for (auto const& entry : orderedEntries) {
+        if (!entry.second.empty())
+          ds.writeData(entry.second.ptr(), entry.second.size());
+      }
+      file->sync();
+      file->close();
+    }
+    File::rename(tmpPath, cachePath);
+
+    double totalMb = (double)(headerBuf.size() + payloadOffset) / (1024.0 * 1024.0);
+    Logger::info("Assets: Saved compiled mod cache '{}' ({} entries, {:.1f} MB) in {:.2f}s",
+        cachePath, orderedEntries.size(), totalMb, Time::monotonicTime() - startTime);
+    STAR_ASSETS_ANDROID_LOGI("Assets: saved compiled mod cache (%zu entries, %.1f MB)",
+        (size_t)orderedEntries.size(), totalMb);
+
+    if (m_settings.keepCompiledCacheInRam) {
+      auto cache = make_shared<CompiledJsonCache>();
+      cache->index.reserve(orderedEntries.size());
+      cache->payload.resize((size_t)payloadOffset);
+      uint64_t offset = 0;
+      for (auto const& entry : orderedEntries) {
+        uint32_t len = (uint32_t)entry.second.size();
+        if (len > 0)
+          std::memcpy(cache->payload.ptr() + offset, entry.second.ptr(), len);
+        cache->index[entry.first] = {offset, len};
+        offset += len;
+      }
+      MutexLocker locker(m_compiledCacheMutex);
+      m_compiledJsonCache = std::move(cache);
+      Logger::info("Assets: Keeping newly compiled mod cache resident in RAM ({:.1f} MB)",
+          (double)payloadOffset / (1024.0 * 1024.0));
+    }
+  } catch (std::exception const& e) {
+    Logger::error("Assets: Failed to save compiled mod cache '{}': {}", cachePath, e.what());
+  }
 }
 
 }

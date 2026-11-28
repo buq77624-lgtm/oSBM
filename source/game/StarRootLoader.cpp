@@ -186,6 +186,9 @@ Root::Settings RootLoader::rootSettingsForOptions(Options const& options) const 
     rootSettings.assetsSettings.digestIgnore = jsonToStringList(assetsSettings.get("digestIgnore"));
     rootSettings.assetsSettings.skipDigest = assetsSettings.getBool("skipDigest", false);
     rootSettings.assetsSettings.skipPreload = assetsSettings.getBool("skipPreload", false);
+    rootSettings.assetsSettings.compiledCachePath = assetsSettings.optString("compiledCachePath");
+    rootSettings.assetsSettings.keepCompiledCacheInRam = assetsSettings.getBool("keepCompiledCacheInRam", false);
+    rootSettings.keepAssetCacheAfterLoad = bootConfig.getBool("keepAssetCacheAfterLoad", false);
 
     rootSettings.assetDirectories = jsonToStringList(bootConfig.get("assetDirectories", JsonArray()));
     rootSettings.assetSources     = jsonToStringList(bootConfig.get("assetSources",     JsonArray()));

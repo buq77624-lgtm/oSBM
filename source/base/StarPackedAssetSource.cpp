@@ -68,6 +68,47 @@ void PackedAssetSource::build(DirectoryAssetSource& directorySource, String cons
   ds.write(indexStart);
 }
 
+JsonObject PackedAssetSource::readMetadata(String const& filename) {
+  FilePtr packedFile = File::open(filename, IOMode::Read);
+  char header[16];
+  packedFile->readFullAbsolute(0, header, sizeof(header));
+  if (ByteArray(header, 8) != ByteArray("SBAsset6", 8))
+    throw AssetSourceException("Packed assets file format unrecognized!");
+  uint64_t indexStart;
+  memcpy(&indexStart, header + 8, sizeof(indexStart));
+  indexStart = fromBigEndian(indexStart);
+
+  StreamOffset fileSize = packedFile->size();
+  if (indexStart + 5 > (uint64_t)fileSize)
+    throw AssetSourceException("No index header found!");
+
+  // Metadata sits at the very start of the index right after "INDEX" and is
+  // tiny compared to the tens of thousands of index entries following it.
+  // Read a modest prefix (64 KB, falling back to full tail if larger) into memory
+  // so we never issue per-byte syscalls or deserialize m_index.
+  size_t tailSize = (size_t)(fileSize - indexStart);
+  size_t prefixSize = std::min<size_t>(tailSize, 64 * 1024);
+  try {
+    ByteArray prefix(prefixSize, 0);
+    packedFile->readFullAbsolute(indexStart, prefix.ptr(), prefix.size());
+    DataStreamBuffer ds(std::move(prefix));
+    if (ds.readBytes(5) != ByteArray("INDEX", 5))
+      throw AssetSourceException("No index header found!");
+    JsonObject metadata;
+    ds.read(metadata);
+    return metadata;
+  } catch (EofException const&) {
+    ByteArray indexData(tailSize, 0);
+    packedFile->readFullAbsolute(indexStart, indexData.ptr(), indexData.size());
+    DataStreamBuffer ds(std::move(indexData));
+    if (ds.readBytes(5) != ByteArray("INDEX", 5))
+      throw AssetSourceException("No index header found!");
+    JsonObject metadata;
+    ds.read(metadata);
+    return metadata;
+  }
+}
+
 PackedAssetSource::PackedAssetSource(String const& filename) {
   m_packedFile = File::open(filename, IOMode::Read);
 

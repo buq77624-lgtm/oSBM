@@ -96,6 +96,10 @@ public:
     // If given, will write changed configuration to the given file within the
     // storage directory.
     Maybe<String> runtimeConfigFile;
+
+    // When true, Root::fullyLoad() runs cleanup() instead of clearCache() so
+    // loaded assets stay warm in RAM up to assetsSettings.memoryLimit.
+    bool keepAssetCacheAfterLoad = false;
   };
 
   // Get pointer to the singleton root instance, if it exists.  Otherwise,

@@ -289,9 +289,8 @@ if(STAR_SYSTEM_FAMILY STREQUAL "windows")
   set_flag(STAR_SYSTEM_FAMILY_WINDOWS)
 elseif(STAR_SYSTEM_FAMILY STREQUAL "mobile")
   set_flag(STAR_SYSTEM_FAMILY_MOBILE)
-  # Switch and Android ARM default to rpmalloc: the system allocators (newlib's
-  # globally-locked dlmalloc on Switch, hardened scudo on Android) measured
-  # as the single largest engine cost -- on Switch under emulation the swap
+  # Switch defaults to rpmalloc: newlib's globally-locked dlmalloc measured
+  # as the single largest engine cost on Switch -- under emulation the swap
   # took the whole engine from ~55ms to ~6ms per frame. Engine-only
   # integration (no libc override); see rpmalloc.c.
   #
@@ -300,8 +299,10 @@ elseif(STAR_SYSTEM_FAMILY STREQUAL "mobile")
   # LiveContainer (where the app runs as a guest inside another process) the
   # post-June binaries with rpmalloc die before main. libmalloc is also the
   # least-bad of the three system allocators, so the win was smallest there.
-  # Android x86_64 aborts during gameplay with rpmalloc, so use bionic there.
-  if(NOT STAR_SYSTEM STREQUAL "ios" AND NOT (STAR_SYSTEM STREQUAL "android" AND CMAKE_ANDROID_ARCH_ABI STREQUAL "x86_64"))
+  # Android x86_64 aborts during gameplay with rpmalloc, and Android ARM64
+  # (e.g. Android 17 with TBI/Scudo) faults inside _rpmalloc_deallocate_large
+  # during world load/generation, so Android stays on Bionic's allocator.
+  if(NOT STAR_SYSTEM STREQUAL "ios" AND NOT STAR_SYSTEM STREQUAL "android")
     set(STAR_USE_RPMALLOC ON)
   endif()
 elseif(STAR_SYSTEM_FAMILY STREQUAL "unix")

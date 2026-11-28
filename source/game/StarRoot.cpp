@@ -60,7 +60,9 @@
 #include "StarDiagnostics.hpp"
 #include "StarMemoryUsage.hpp"
 
+#include <algorithm>
 #include <sstream>
+#include <thread>
 #ifdef STAR_SYSTEM_SWITCH
 #include <malloc.h>
 #endif
@@ -69,14 +71,20 @@ namespace Star {
 
 namespace {
   unsigned const RootMaintenanceSleep = 5000;
-// Gated on the real mobile-device family, not STAR_PLATFORM_MOBILE: a desktop
-// build using the oSBM launcher path (STAR_PC_MOBILE_LAUNCHER) should keep the
-// desktop 4-thread asset load, not the single-threaded mobile value.
-#if STAR_SYSTEM_FAMILY_MOBILE
-  unsigned const RootLoadThreads = 1;
+
+  unsigned rootLoadThreadCount() {
+#if defined(STAR_SYSTEM_ANDROID)
+    unsigned hw = std::thread::hardware_concurrency();
+    return std::clamp(hw > 0 ? hw : 4u, 2u, 6u);
+#elif defined(STAR_SYSTEM_IOS)
+    unsigned hw = std::thread::hardware_concurrency();
+    return std::clamp(hw > 0 ? hw / 2u : 2u, 2u, 4u);
+#elif STAR_SYSTEM_FAMILY_MOBILE
+    return 1;
 #else
-  unsigned const RootLoadThreads = 4;
+    return 4;
 #endif
+  }
 
   String processMemorySummary() {
 #if defined(STAR_SYSTEM_SWITCH)
@@ -493,16 +501,37 @@ void Root::loadMods(StringList modDirectories, bool _reload) {
 }
 
 void Root::fullyLoad() {
-  Logger::info("Root: Loading everything with {} worker thread(s)", RootLoadThreads);
+  unsigned loadThreads = rootLoadThreadCount();
+  Logger::info("Root: Loading everything with {} worker thread(s)", loadThreads);
   Logger::info("Root: Memory before fullyLoad: {}", processMemorySummary());
   m_fullyLoading.store(true);
-  auto workerPool = WorkerPool("Root::fullyLoad", RootLoadThreads);
+  auto startSeconds = Time::monotonicTime();
+
+  // Ensure Assets and Configuration are initialized before fanning out
+  // database loaders so worker threads do not pile up waiting on m_assetsMutex.
+  assets();
+  configuration();
+  if (m_assets)
+    m_assets->beginCompiledCacheSession();
+
+  auto workerPool = WorkerPool("Root::fullyLoad", loadThreads);
   List<WorkerPoolHandle> loaders;
 
   loaders.reserve(40);
 
-  loaders.append(workerPool.addWork(swallow(bind(&Root::assets, this))));
-  loaders.append(workerPool.addWork(swallow(bind(&Root::configuration, this))));
+  // Schedule the heaviest databases first (longest-job-first) so multi-core
+  // startup finishes without a single-thread tail.
+  loaders.append(workerPool.addWork(swallow(bind(&Root::itemDatabase, this))));
+  loaders.append(workerPool.addWork(swallow(bind(&Root::objectDatabase, this))));
+  loaders.append(workerPool.addWork(swallow(bind(&Root::monsterDatabase, this))));
+  loaders.append(workerPool.addWork(swallow(bind(&Root::dungeonDefinitions, this))));
+  loaders.append(workerPool.addWork(swallow(bind(&Root::materialDatabase, this))));
+  loaders.append(workerPool.addWork(swallow(bind(&Root::npcDatabase, this))));
+  loaders.append(workerPool.addWork(swallow(bind(&Root::biomeDatabase, this))));
+  loaders.append(workerPool.addWork(swallow(bind(&Root::projectileDatabase, this))));
+  loaders.append(workerPool.addWork(swallow(bind(&Root::treasureDatabase, this))));
+  loaders.append(workerPool.addWork(swallow(bind(&Root::plantDatabase, this))));
+  loaders.append(workerPool.addWork(swallow(bind(&Root::tilesetDatabase, this))));
   loaders.append(workerPool.addWork(swallow(bind(&Root::codexDatabase, this))));
   loaders.append(workerPool.addWork(swallow(bind(&Root::behaviorDatabase, this))));
   loaders.append(workerPool.addWork(swallow(bind(&Root::techDatabase, this))));
@@ -522,36 +551,31 @@ void Root::fullyLoad() {
   loaders.append(workerPool.addWork(swallow(bind(&Root::collectionDatabase, this))));
   loaders.append(workerPool.addWork(swallow(bind(&Root::statisticsDatabase, this))));
   loaders.append(workerPool.addWork(swallow(bind(&Root::speciesDatabase, this))));
-  loaders.append(workerPool.addWork(swallow(bind(&Root::projectileDatabase, this))));
   loaders.append(workerPool.addWork(swallow(bind(&Root::stagehandDatabase, this))));
   loaders.append(workerPool.addWork(swallow(bind(&Root::damageDatabase, this))));
   loaders.append(workerPool.addWork(swallow(bind(&Root::effectSourceDatabase, this))));
   loaders.append(workerPool.addWork(swallow(bind(&Root::statusEffectDatabase, this))));
-  loaders.append(workerPool.addWork(swallow(bind(&Root::treasureDatabase, this))));
-  loaders.append(workerPool.addWork(swallow(bind(&Root::materialDatabase, this))));
-  loaders.append(workerPool.addWork(swallow(bind(&Root::objectDatabase, this))));
-  loaders.append(workerPool.addWork(swallow(bind(&Root::npcDatabase, this))));
-  loaders.append(workerPool.addWork(swallow(bind(&Root::plantDatabase, this))));
-  loaders.append(workerPool.addWork(swallow(bind(&Root::itemDatabase, this))));
-  loaders.append(workerPool.addWork(swallow(bind(&Root::monsterDatabase, this))));
   loaders.append(workerPool.addWork(swallow(bind(&Root::vehicleDatabase, this))));
   loaders.append(workerPool.addWork(swallow(bind(&Root::playerFactory, this))));
   loaders.append(workerPool.addWork(swallow(bind(&Root::entityFactory, this))));
-  loaders.append(workerPool.addWork(swallow(bind(&Root::biomeDatabase, this))));
   loaders.append(workerPool.addWork(swallow(bind(&Root::liquidsDatabase, this))));
-  loaders.append(workerPool.addWork(swallow(bind(&Root::dungeonDefinitions, this))));
-  loaders.append(workerPool.addWork(swallow(bind(&Root::tilesetDatabase, this))));
 
-  auto startSeconds = Time::monotonicTime();
   for (auto& loader : loaders)
     loader.finish();
   Logger::info("Root: Loaded everything in {} seconds", Time::monotonicTime() - startSeconds);
   Logger::info("Root: Memory after fullyLoad: {}", processMemorySummary());
 
+  if (m_assets)
+    m_assets->finishCompiledCacheSession();
+
   {
     MutexLocker locker(m_assetsMutex);
-    if (m_assets)
-      m_assets->clearCache();
+    if (m_assets) {
+      if (m_settings.keepAssetCacheAfterLoad)
+        m_assets->cleanup();
+      else
+        m_assets->clearCache();
+    }
   }
   jsonInternClear();
   // Unmap while maintenance still skips Assets::cleanup (m_fullyLoading).
@@ -811,21 +835,21 @@ StringList Root::scanForAssetSources(StringList const& directories, StringList c
   StringMap<shared_ptr<AssetSource>> namedSources;
 
   auto processEntry = [&](String const& sourcePath, bool isDirectory) -> bool {
-    AssetSourcePtr source;
+    Maybe<JsonObject> maybeMetadata;
     auto name = File::baseName(sourcePath);
     if (name.beginsWith(".") || name.beginsWith("_"))
       Logger::info("Root: Skipping hidden '{}' in asset directory", name);
     else if (isDirectory)
-      source = make_shared<DirectoryAssetSource>(sourcePath);
+      maybeMetadata = DirectoryAssetSource::readMetadata(sourcePath);
     else if (sourcePath.endsWith(".pak"))
-      source = make_shared<PackedAssetSource>(sourcePath);
+      maybeMetadata = PackedAssetSource::readMetadata(sourcePath);
     else
       Logger::warn("Root: Unrecognized file in asset directory '{}', skipping", name);
 
-    if (!source)
+    if (!maybeMetadata)
       return false;
 
-    auto metadata = source->metadata();
+    auto const& metadata = *maybeMetadata;
 
     auto assetSource = make_shared<AssetSource>();
     assetSource->path = sourcePath;

@@ -25,6 +25,9 @@ public:
   static void build(DirectoryAssetSource& directorySource, String const& targetPackedFile,
       StringList const& extensionSorting = {}, BuildProgressCallback progressCallback = {});
 
+  // Fast metadata-only reader that skips deserializing the full asset index.
+  static JsonObject readMetadata(String const& packedFileName);
+
   PackedAssetSource(String const& packedFileName);
 
   JsonObject metadata() const override;

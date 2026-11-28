@@ -84,6 +84,16 @@ public:
     // entries until the cache fits, which is what keeps a heavily modded load
     // order from walking a 3GB device into an out-of-memory abort.
     uint64_t memoryLimit = 0;
+
+    // Optional path to a per-profile persistent compiled JSON binary cache.
+    // On a matching source fingerprint, readJson() deserializes final
+    // pre-patched JSON straight from the compiled binary blob, skipping random
+    // flash I/O, UTF-8 parsing, JSON patching, and Lua patch scripts.
+    Maybe<String> compiledCachePath;
+
+    // When true, keep the compiled binary JSON cache resident in RAM after
+    // Root::fullyLoad() finishes so in-game JSON loads also hit memory.
+    bool keepCompiledCacheInRam = false;
   };
 
   enum class QueuePriority {
@@ -280,6 +290,11 @@ public:
   // Run a cleanup pass and remove any assets past their time to live.
   void cleanup();
 
+  // Manage the persistent compiled JSON cache around Root::fullyLoad().
+  void beginCompiledCacheSession();
+  void finishCompiledCacheSession();
+  bool compiledCacheLoaded() const;
+
 private:
   EnumMap<AssetType> const AssetTypeNames{
       {AssetType::Json, "json"},
@@ -343,6 +358,16 @@ private:
   // Updates time on the given asset (with smearing).
   void freshen(shared_ptr<AssetData> const& asset) const;
 
+  struct CompiledJsonCache {
+    ByteArray payload;
+    CaseInsensitiveStringMap<pair<uint64_t, uint32_t>> index;
+  };
+
+  ByteArray computeCompiledCacheFingerprint(List<pair<String, AssetSourcePtr>> const& sources) const;
+  shared_ptr<CompiledJsonCache const> compiledCacheSnapshot() const;
+  bool loadCompiledCache(String const& cachePath);
+  void saveCompiledCache(String const& cachePath);
+
   Settings m_settings;
 
   mutable Mutex m_assetsMutex;
@@ -378,6 +403,13 @@ private:
   CaseInsensitiveStringMap<CaseInsensitiveStringSet> m_filesByExtension;
 
   ByteArray m_digest;
+
+  ByteArray m_compiledCacheFingerprint;
+  mutable Mutex m_compiledCacheMutex;
+  mutable shared_ptr<CompiledJsonCache const> m_compiledJsonCache;
+  mutable std::atomic<bool> m_recordingCompiledCache{false};
+  mutable Mutex m_compiledStagingMutex;
+  mutable CaseInsensitiveStringMap<ByteArray> m_compiledJsonStaging;
 
   List<ThreadFunction<void>> m_workerThreads;
   atomic<bool> m_stopThreads;

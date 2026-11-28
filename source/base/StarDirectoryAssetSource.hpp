@@ -13,6 +13,10 @@ public:
   // 'ignorePatterns' is ignored.
   DirectoryAssetSource(String const& baseDirectory, StringList const& ignorePatterns = {});
 
+  // Fast metadata-only reader that checks /_metadata and /.metadata without
+  // recursively walking the directory tree.
+  static JsonObject readMetadata(String const& baseDirectory);
+
   JsonObject metadata() const override;
   StringList assetPaths() const override;
 

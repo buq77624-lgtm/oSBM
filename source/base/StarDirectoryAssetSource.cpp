@@ -4,6 +4,20 @@
 
 namespace Star {
 
+JsonObject DirectoryAssetSource::readMetadata(String const& baseDirectory) {
+  for (auto fileName : {"_metadata", ".metadata"}) {
+    String metadataFile = File::relativeTo(baseDirectory, fileName);
+    if (File::isFile(metadataFile)) {
+      try {
+        return Json::parseJson(File::readFileString(metadataFile)).toObject();
+      } catch (JsonException const& e) {
+        throw AssetSourceException(strf("Could not load metadata file '{}' from assets", metadataFile), e);
+      }
+    }
+  }
+  return {};
+}
+
 DirectoryAssetSource::DirectoryAssetSource(String const& baseDirectory, StringList const& ignorePatterns) {
   m_baseDirectory = baseDirectory;
   m_ignorePatterns = ignorePatterns;
