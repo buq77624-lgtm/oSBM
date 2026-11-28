@@ -11,6 +11,8 @@
 #include "StarImageStretchWidget.hpp"
 #include "StarProgressWidget.hpp"
 #include "StarFuelWidget.hpp"
+#include "StarScrollArea.hpp"
+#include "StarSliderBar.hpp"
 #include "StarTooltipLayout.hpp"
 
 #include <limits>
@@ -143,6 +145,27 @@ PanePtr PaneManager::getPaneAt(Vec2I const& position) const {
   }
 
   return {};
+}
+
+bool PaneManager::pointInScrollableArea(Vec2I const& position) const {
+  auto pane = getPaneAt(position);
+  if (!pane)
+    return false;
+  WidgetPtr child = pane->getChildAt(position);
+  if (!child)
+    return false;
+  if (as<SliderBarWidget>(child) || as<ScrollBar>(child))
+    return false;
+  for (Widget* cur = child.get(); cur != nullptr; cur = cur->parent()) {
+    if (dynamic_cast<ScrollBar*>(cur) || dynamic_cast<SliderBarWidget*>(cur))
+      return false;
+    if (auto sa = dynamic_cast<ScrollArea*>(cur)) {
+      Vec2I maxScroll = sa->maxScrollPosition();
+      if ((sa->verticalScroll() && maxScroll[1] > 0) || (sa->horizontalScroll() && maxScroll[0] > 0))
+        return true;
+    }
+  }
+  return false;
 }
 
 List<PanePtr> PaneManager::getAllPanes() {

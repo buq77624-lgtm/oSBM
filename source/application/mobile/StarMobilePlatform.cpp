@@ -209,6 +209,7 @@ std::mutex g_mobileTargetWheelMutex;
 MobileTargetWheelPlacement g_mobileTargetWheelPlacement;
 std::mutex g_mobileCallbackMutex;
 std::function<bool(Vec2F const&)> g_mobileHudHitTestCallback;
+std::function<bool(Vec2F const&)> g_mobileScrollHitTestCallback;
 std::function<bool(Vec2F const&)> g_mobileInteractTapCallback;
 std::function<void()> g_mobilePauseToggleCallback;
 std::function<void(bool, bool, bool, Vec2F const&, Vec2F const&)> g_mobileManipulatorWheelCallback;
@@ -257,6 +258,7 @@ void setMobileGameplayActive(bool active) {
     {
       std::lock_guard<std::mutex> lock(g_mobileCallbackMutex);
       g_mobileHudHitTestCallback = {};
+      g_mobileScrollHitTestCallback = {};
       g_mobileInteractTapCallback = {};
       g_mobilePauseToggleCallback = {};
       g_mobileManipulatorWheelCallback = {};
@@ -283,6 +285,10 @@ void setMobileCombatState(bool inWorld, Vec2F playerScreenPos, bool hasLockTarge
 void setMobileHudHitTestCallback(std::function<bool(Vec2F const&)> cb) {
   std::lock_guard<std::mutex> lock(g_mobileCallbackMutex);
   g_mobileHudHitTestCallback = std::move(cb);
+}
+void setMobileScrollHitTestCallback(std::function<bool(Vec2F const&)> cb) {
+  std::lock_guard<std::mutex> lock(g_mobileCallbackMutex);
+  g_mobileScrollHitTestCallback = std::move(cb);
 }
 void setMobileInteractTapCallback(std::function<bool(Vec2F const&)> cb) {
   std::lock_guard<std::mutex> lock(g_mobileCallbackMutex);
@@ -5700,6 +5706,14 @@ private:
         {
           std::lock_guard<std::mutex> lock(g_mobileCallbackMutex);
           cb = g_mobileHudHitTestCallback;
+        }
+        return cb ? cb(pos) : false;
+      });
+      m_touchAdapter->setUiScrollHitTest([](Vec2F const& pos) -> bool {
+        std::function<bool(Vec2F const&)> cb;
+        {
+          std::lock_guard<std::mutex> lock(g_mobileCallbackMutex);
+          cb = g_mobileScrollHitTestCallback;
         }
         return cb ? cb(pos) : false;
       });

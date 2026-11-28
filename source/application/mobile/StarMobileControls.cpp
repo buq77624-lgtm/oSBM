@@ -1027,6 +1027,7 @@ public:
     }
   }
   void setHudHitTest(std::function<bool(Vec2F const&)> test) { m_hudHitTest = std::move(test); }
+  void setUiScrollHitTest(std::function<bool(Vec2F const&)> test) { m_uiScrollHitTest = std::move(test); }
   void setInteractTapHandler(std::function<bool(Vec2F const&)> handler) { m_interactTapHandler = std::move(handler); }
 
   void setInterfaceObstructed(bool obstructed) {
@@ -1602,6 +1603,9 @@ private:
     bool dragAimEngaged = false;
     int hotbarSlot = -1;
     bool uiDragEngaged = false;
+    bool uiScrollCandidate = false;
+    bool uiScrolling = false;
+    float uiScrollAccumY = 0.0f;
     bool wheelMoved = false;
     Vec2F wheelAnchor;
     bool directBuildPaint = false;
@@ -1957,7 +1961,7 @@ private:
     }
 
     bool uiHit = !m_gameplayActive || (m_interfaceObstructed && m_config.revamped);
-    if (!claimedControl && !uiHit && m_hudHitTest && m_gameplayActive && m_config.revamped)
+    if (!claimedControl && !uiHit && m_hudHitTest && m_gameplayActive)
       uiHit = m_hudHitTest(toInputSpace(pos));
 
     if (claimedControl) {
@@ -1967,7 +1971,12 @@ private:
       // independent of gameplay layout, gesture bindings and the overlay preference.
       state.role = FingerRole::UiPointer;
       emitMouseMove(pos);
-      setMouseOwner(strf("uiTouch{}", finger), MouseButton::Left, true);
+      if (m_gameplayActive && m_uiScrollHitTest && m_uiScrollHitTest(toInputSpace(pos))) {
+        state.uiScrollCandidate = true;
+        state.touchpadAnchor = pos;
+      } else {
+        setMouseOwner(strf("uiTouch{}", finger), MouseButton::Left, true);
+      }
     } else if (!m_config.directTouchGestures) {
       state.role = FingerRole::None;
       state.movedTooFarForTap = true;
@@ -2053,11 +2062,34 @@ private:
     trackTapMotion(*ptr, pos);
 
     if (ptr->role == FingerRole::UiPointer) {
-      float dragThreshold = std::max(3.8f, controlRadius() * 0.045f);
-      if (!ptr->uiDragEngaged && (pos - ptr->startPos).magnitude() >= dragThreshold)
-        ptr->uiDragEngaged = true;
-      if (ptr->uiDragEngaged)
-        emitMouseMove(pos);
+      float dragThreshold = std::max(12.0f, controlRadius() * 0.14f);
+      if (ptr->uiScrollCandidate) {
+        if (!ptr->uiScrolling && (pos - ptr->startPos).magnitude() >= dragThreshold) {
+          ptr->uiScrolling = true;
+          ptr->uiScrollAccumY = 0.0f;
+          ptr->touchpadAnchor = pos;
+        }
+        if (ptr->uiScrolling) {
+          float dy = pos[1] - ptr->touchpadAnchor[1];
+          ptr->touchpadAnchor = pos;
+          ptr->uiScrollAccumY += dy;
+          float step = std::max(18.0f, controlRadius() * 0.22f);
+          Vec2F wheelPos = toInputSpace(ptr->startPos);
+          while (ptr->uiScrollAccumY <= -step) {
+            emitEvent(MouseWheelEvent{MouseWheel::Down, wheelPos});
+            ptr->uiScrollAccumY += step;
+          }
+          while (ptr->uiScrollAccumY >= step) {
+            emitEvent(MouseWheelEvent{MouseWheel::Up, wheelPos});
+            ptr->uiScrollAccumY -= step;
+          }
+        }
+      } else {
+        if (!ptr->uiDragEngaged && (pos - ptr->startPos).magnitude() >= dragThreshold)
+          ptr->uiDragEngaged = true;
+        if (ptr->uiDragEngaged)
+          emitMouseMove(pos);
+      }
     } else if (ptr->role == FingerRole::HotbarSlider) {
       if (auto element = findElement(ptr->elementId)) {
         Vec2F rMin, rMax;
@@ -2166,8 +2198,15 @@ private:
 
     switch (ptr->role) {
       case FingerRole::UiPointer:
-        emitMouseMove(ptr->uiDragEngaged ? pos : ptr->startPos);
-        setMouseOwner(strf("uiTouch{}", finger), MouseButton::Left, false);
+        if (ptr->uiScrollCandidate) {
+          if (!ptr->uiScrolling && !canceled) {
+            emitMouseMove(ptr->startPos);
+            emitMouseClick(ptr->startPos, MouseButton::Left);
+          }
+        } else {
+          emitMouseMove(ptr->uiDragEngaged ? pos : ptr->startPos);
+          setMouseOwner(strf("uiTouch{}", finger), MouseButton::Left, false);
+        }
         break;
       case FingerRole::HotbarSlider:
         if (m_hotbarSliderElementId == ptr->elementId)
@@ -3129,6 +3168,7 @@ private:
   std::function<void()> m_pauseToggleHandler;
   std::function<void(bool, bool, bool, Vec2F const&, Vec2F const&)> m_manipulatorWheelHandler;
   std::function<void(int, int)> m_hapticHandler;
+  std::function<bool(Vec2F const&)> m_uiScrollHitTest;
   std::function<uintptr_t(String const&)> m_textureLoader;
   bool m_interfaceObstructed = false;
   bool m_facingLeft = false;
@@ -3795,6 +3835,7 @@ void MobileTouchInputAdapter::setHotbarGroup(unsigned group) { m_impl->setHotbar
 void MobileTouchInputAdapter::setHotbarSlot(int slot) { m_impl->setHotbarSlot(slot); }
 void MobileTouchInputAdapter::setCombatState(MobileCombatState const& state) { m_impl->setCombatState(state); }
 void MobileTouchInputAdapter::setHudHitTest(std::function<bool(Vec2F const&)> test) { m_impl->setHudHitTest(std::move(test)); }
+void MobileTouchInputAdapter::setUiScrollHitTest(std::function<bool(Vec2F const&)> test) { m_impl->setUiScrollHitTest(std::move(test)); }
 void MobileTouchInputAdapter::setInteractTapHandler(std::function<bool(Vec2F const&)> handler) { m_impl->setInteractTapHandler(std::move(handler)); }
 void MobileTouchInputAdapter::setInterfaceObstructed(bool obstructed) { m_impl->setInterfaceObstructed(obstructed); }
 void MobileTouchInputAdapter::setGyroAvailable(bool available) { m_impl->setGyroAvailable(available); }

@@ -296,6 +296,7 @@ public:
   void setFacingLeft(bool left);
   void setCombatState(MobileCombatState const& state);
   void setHudHitTest(std::function<bool(Vec2F const&)> test);
+  void setUiScrollHitTest(std::function<bool(Vec2F const&)> test);
   void setInteractTapHandler(std::function<bool(Vec2F const&)> handler);
   void setTextureLoader(std::function<uintptr_t(String const&)> loader);
   void setHudVisibilityHandler(std::function<void(bool)> handler);

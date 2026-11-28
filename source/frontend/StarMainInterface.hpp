@@ -117,6 +117,7 @@ public:
 
   bool windowsOpen() const;
   bool pointHitsHud(Vec2F const& mousePos) const;
+  bool pointInScrollableArea(Vec2F const& mousePos) const;
 
   MerchantPanePtr activeMerchantPane() const;
 

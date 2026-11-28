@@ -89,6 +89,7 @@ void setMobileCombatState(bool inWorld, Vec2F playerScreenPos, bool hasLockTarge
     bool manualAimBlocked, bool combatItemEquipped, bool chargeWeaponEquipped,
     bool buildingItemEquipped, bool buildPlaceBackground, bool manualTargetLocked);
 void setMobileHudHitTestCallback(std::function<bool(Vec2F const&)> cb);
+void setMobileScrollHitTestCallback(std::function<bool(Vec2F const&)> cb);
 void setMobileInteractTapCallback(std::function<bool(Vec2F const&)> cb);
 void setMobilePauseToggleCallback(std::function<void()> cb);
 void setMobileManipulatorWheelCallback(std::function<void(bool, bool, bool, Vec2F const&, Vec2F const&)> cb);
@@ -343,6 +344,7 @@ void ClientApplication::shutdown() {
 #ifdef STAR_PLATFORM_MOBILE
   setMobileGameplayActive(false);
   setMobileHudHitTestCallback({});
+  setMobileScrollHitTestCallback({});
   setMobileInteractTapCallback({});
   setMobilePauseToggleCallback({});
   setMobileManipulatorWheelCallback({});
@@ -1195,6 +1197,8 @@ void ClientApplication::changeState(MainAppState newState) {
     m_mobilePaused = false;
 #ifdef STAR_PLATFORM_MOBILE
     setMobileHudHitTestCallback({});
+    setMobileScrollHitTestCallback({});
+  setMobileScrollHitTestCallback({});
     setMobileInteractTapCallback({});
     setMobilePauseToggleCallback({});
     setMobileManipulatorWheelCallback({});
@@ -1489,6 +1493,9 @@ void ClientApplication::changeState(MainAppState newState) {
     });
     setMobileHudHitTestCallback([this](Vec2F const& pos) -> bool {
       return m_mainInterface && m_mainInterface->pointHitsHud(pos);
+    });
+    setMobileScrollHitTestCallback([this](Vec2F const& pos) -> bool {
+      return m_mainInterface && m_mainInterface->pointInScrollableArea(pos);
     });
     setMobileInteractTapCallback([this](Vec2F const& pos) -> bool {
       if (!m_player || !m_universeClient || !m_worldPainter || !m_mainInterface)

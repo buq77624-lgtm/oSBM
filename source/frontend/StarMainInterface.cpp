@@ -562,6 +562,12 @@ bool MainInterface::pointHitsHud(Vec2F const& mousePos) const {
   return false;
 }
 
+bool MainInterface::pointInScrollableArea(Vec2F const& mousePos) const {
+  if (m_disableHud || m_actionWheelActive || m_mmWheelActive)
+    return false;
+  return m_paneManager.pointInScrollableArea(Vec2I::round(mousePos / interfaceScale()));
+}
+
 MerchantPanePtr MainInterface::activeMerchantPane() const {
   if (m_paneManager.isDisplayed(m_merchantWindow))
     return m_merchantWindow;
