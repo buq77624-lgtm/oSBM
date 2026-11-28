@@ -42,6 +42,7 @@
 #ifdef STAR_PLATFORM_MOBILE
 #include "StarItem.hpp"
 #include "StarActiveItem.hpp"
+#include "StarThrownItem.hpp"
 #include "StarMaterialItem.hpp"
 #include "StarObjectItem.hpp"
 #include "StarLiquidItem.hpp"
@@ -86,7 +87,8 @@ int takeMobileHudVisibilityRequest();
 void setMobileInterfaceState(bool obstructed, unsigned hotbarGroup, int hotbarSlot, bool facingLeft);
 void setMobileCombatState(bool inWorld, Vec2F playerScreenPos, bool hasLockTarget, Vec2F targetScreenPos,
     bool targetInAutoAttackRange, bool hasInteractTarget, Vec2F interactScreenPos,
-    bool manualAimBlocked, bool combatItemEquipped, bool chargeWeaponEquipped,
+    bool manualAimBlocked, bool combatItemEquipped, bool primaryWeapon, bool altWeapon,
+    bool chargeWeaponEquipped, bool semiAutoWeaponEquipped,
     bool buildingItemEquipped, bool buildPlaceBackground, bool manualTargetLocked);
 void setMobileHudHitTestCallback(std::function<bool(Vec2F const&)> cb);
 void setMobileScrollHitTestCallback(std::function<bool(Vec2F const&)> cb);
@@ -1202,7 +1204,7 @@ void ClientApplication::changeState(MainAppState newState) {
     setMobileInteractTapCallback({});
     setMobilePauseToggleCallback({});
     setMobileManipulatorWheelCallback({});
-    setMobileCombatState(false, {}, false, {}, false, false, {}, false, false, false, false, false, false);
+    setMobileCombatState(false, {}, false, {}, false, false, {}, false, false, false, false, false, false, false, false, false);
     m_autoAimLockedEntity = NullEntityId;
     m_manualLockTarget = NullEntityId;
     m_manualInteractTarget = NullEntityId;
@@ -2397,11 +2399,16 @@ void ClientApplication::updateRunning(float dt) {
     bool combatItemEquipped = false;
     bool manualAimBlocked = false;
     bool chargeWeaponEquipped = false;
+    bool semiAutoWeaponEquipped = false;
     bool buildingItemEquipped = false;
     bool buildPlaceBackground = false;
 
     auto isCombatWeapon = [](ItemPtr const& item) -> bool {
-      if (!item || !is<ActiveItem>(item))
+      if (!item)
+        return false;
+      if (is<ThrownItem>(item))
+        return true;
+      if (!is<ActiveItem>(item))
         return false;
       auto const& tags = item->itemTags();
       if (tags.contains("weapon"))
@@ -2432,10 +2439,47 @@ void ClientApplication::updateRunning(float dt) {
         return false;
       auto const& tags = item->itemTags();
       if (tags.contains("hammer") || tags.contains("greathammer") || tags.contains("bow")
-          || tags.contains("crossbow") || tags.contains("staff") || tags.contains("wand"))
+          || tags.contains("crossbow") || tags.contains("staff") || tags.contains("wand")
+          || tags.contains("boomerang") || tags.contains("chakram"))
         return true;
       String cat = item->category().toLower();
-      return cat.contains("hammer") || cat.contains("bow") || cat.contains("staff") || cat.contains("wand");
+      if (cat.contains("hammer") || cat.contains("bow") || cat.contains("staff")
+          || cat.contains("wand") || cat.contains("boomerang") || cat.contains("chakram"))
+        return true;
+      if (auto ability = item->instanceValue("primaryAbility"); ability.isType(Json::Type::Object)) {
+        if (ability.getString("fireType", "").equalsIgnoreCase("charge") || ability.contains("chargeTime"))
+          return true;
+      }
+      return false;
+    };
+    auto isSemiAutoWeapon = [&](ItemPtr const& item) -> bool {
+      if (!item)
+        return false;
+      if (is<ThrownItem>(item))
+        return true;
+      if (!is<ActiveItem>(item) || isChargeWeapon(item) || isMeleeWeapon(item))
+        return false;
+      if (auto ability = item->instanceValue("primaryAbility"); ability.isType(Json::Type::Object)) {
+        String fireType = ability.getString("fireType", "");
+        if (fireType.equalsIgnoreCase("semi") || fireType.equalsIgnoreCase("burst"))
+          return true;
+        if (ability.contains("allowHoldFire") && !ability.getBool("allowHoldFire", true))
+          return true;
+        if (fireType.equalsIgnoreCase("auto") || ability.getBool("fullAuto", false))
+          return false;
+      }
+      if (auto fireType = item->instanceValue("fireType"); fireType.isType(Json::Type::String)) {
+        String ft = fireType.toString();
+        if (ft.equalsIgnoreCase("semi") || ft.equalsIgnoreCase("burst"))
+          return true;
+        if (ft.equalsIgnoreCase("auto"))
+          return false;
+      }
+      // Many vanilla/mod 1H pistols & ranged ActiveItems don't declare fullAuto/fireType="auto"
+      // and only fire once per MouseButtonDown edge; pulsing tap-release keeps them firing reliably.
+      if (item->twoHanded())
+        return false;
+      return true;
     };
 
     ItemPtr primaryItem = m_player->primaryHandItem();
@@ -2444,6 +2488,7 @@ void ClientApplication::updateRunning(float dt) {
     bool altWeapon = isCombatWeapon(altItem);
     combatItemEquipped = primaryWeapon || altWeapon;
     chargeWeaponEquipped = (primaryWeapon && isChargeWeapon(primaryItem)) || (altWeapon && isChargeWeapon(altItem));
+    semiAutoWeaponEquipped = (primaryWeapon && isSemiAutoWeapon(primaryItem)) || (altWeapon && isSemiAutoWeapon(altItem));
     bool tileOrLiquidEquipped = is<MaterialItem>(primaryItem) || is<LiquidItem>(primaryItem)
         || (!primaryItem && (is<MaterialItem>(altItem) || is<LiquidItem>(altItem)));
     buildingItemEquipped = tileOrLiquidEquipped || is<ObjectItem>(primaryItem)
@@ -2769,7 +2814,8 @@ void ClientApplication::updateRunning(float dt) {
 
     setMobileCombatState(inWorld, playerScreenPos, hasLockTarget, targetScreenPos,
         targetInAutoAttackRange, hasInteractTarget, interactScreenPos,
-        manualAimBlocked, combatItemEquipped, chargeWeaponEquipped,
+        manualAimBlocked, combatItemEquipped, primaryWeapon, altWeapon,
+        chargeWeaponEquipped, semiAutoWeaponEquipped,
         buildingItemEquipped, buildPlaceBackground, m_manualLockTarget != NullEntityId);
 #endif
     bool inputActive = m_mainInterface->textInputActive();

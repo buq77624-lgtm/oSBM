@@ -273,12 +273,14 @@ void setMobileInterfaceState(bool obstructed, unsigned hotbarGroup, int hotbarSl
 }
 void setMobileCombatState(bool inWorld, Vec2F playerScreenPos, bool hasLockTarget, Vec2F targetScreenPos,
     bool targetInAutoAttackRange, bool hasInteractTarget, Vec2F interactScreenPos,
-    bool manualAimBlocked, bool combatItemEquipped, bool chargeWeaponEquipped,
+    bool manualAimBlocked, bool combatItemEquipped, bool primaryWeapon, bool altWeapon,
+    bool chargeWeaponEquipped, bool semiAutoWeaponEquipped,
     bool buildingItemEquipped, bool buildPlaceBackground, bool manualTargetLocked) {
   std::lock_guard<std::mutex> lock(g_mobileCombatStateMutex);
   g_mobileCombatState = MobileCombatState{
     inWorld, playerScreenPos, hasLockTarget, targetScreenPos, targetInAutoAttackRange,
-    hasInteractTarget, interactScreenPos, manualAimBlocked, combatItemEquipped, chargeWeaponEquipped,
+    hasInteractTarget, interactScreenPos, manualAimBlocked, combatItemEquipped,
+    primaryWeapon, altWeapon, chargeWeaponEquipped, semiAutoWeaponEquipped,
     buildingItemEquipped, buildPlaceBackground, manualTargetLocked
   };
 }

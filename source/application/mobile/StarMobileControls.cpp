@@ -1205,9 +1205,11 @@ public:
     m_manualAimUntilMs = 0;
     m_autoAttackSuppressUntilMs = 0;
     m_autoAttackMouseHeld = false;
+    m_autoAttackRightHeld = false;
     m_smoothedLockScreenPos = {};
     m_hasSmoothedLockPos = false;
     m_chargeCycleStartMs = 0;
+    m_aimSemiCycleStartMs = 0;
   }
 
   static String perfCounterText(PerformanceCounterMode mode, float fps) {
@@ -1568,8 +1570,21 @@ private:
     float threshold = std::clamp(m_config.aimStickAutoFireThreshold, 0.0f, 1.0f);
     bool active = m_config.revamped && m_aimJoystickActive && mag > 0.0001f
         && threshold < 0.999f && mag >= threshold;
-    setMouseOwner("touchAimLeft", MouseButton::Left, active && (m_touchAimMode == 0 || m_touchAimMode == 2));
-    setMouseOwner("touchAimRight", MouseButton::Right, active && (m_touchAimMode == 1 || m_touchAimMode == 2));
+    bool autoRightFallback = (m_touchAimMode == 0 && !m_combatState.primaryWeapon && m_combatState.altWeapon);
+    bool wantLeft = active && ((m_touchAimMode == 0 && !autoRightFallback) || m_touchAimMode == 2);
+    bool wantRight = active && (m_touchAimMode == 1 || m_touchAimMode == 2 || autoRightFallback);
+    if ((wantLeft || wantRight) && m_combatState.semiAutoWeaponEquipped && !m_combatState.chargeWeaponEquipped) {
+      int64_t now = Time::monotonicMilliseconds();
+      if (m_aimSemiCycleStartMs == 0)
+        m_aimSemiCycleStartMs = now;
+      bool pulse = ((now - m_aimSemiCycleStartMs) % 240) < 140;
+      wantLeft = wantLeft && pulse;
+      wantRight = wantRight && pulse;
+    } else {
+      m_aimSemiCycleStartMs = 0;
+    }
+    setMouseOwner("touchAimLeft", MouseButton::Left, wantLeft);
+    setMouseOwner("touchAimRight", MouseButton::Right, wantRight);
   }
 
   enum class FingerRole {
@@ -2453,6 +2468,8 @@ private:
     setKeyOwner("joystick:up", Key::W, m_moveVec[1] < -0.30f);
     setKeyOwner("joystick:down", Key::S, m_moveVec[1] > 0.30f);
     updateVirtualAimTarget();
+    if (m_aimJoystickActive)
+      updateAimAttack();
     applyAutoAimAndTurn();
     releaseExpiredPulsedActions();
     processMacroEvents();
@@ -2502,22 +2519,33 @@ private:
       m_hasSmoothedLockPos = false;
     }
 
-    bool rightHeld = m_mouseHoldCounts.value(MouseButton::Right, 0) > 0;
+    bool manualRightHeld = m_mouseHoldCounts.value(MouseButton::Right, 0) > (m_autoAttackRightHeld ? 1u : 0u);
     bool manualLeftHeld = m_mouseHoldCounts.value(MouseButton::Left, 0) > (m_autoAttackMouseHeld ? 1u : 0u);
     bool canAutoAttack = autoAimArmed && m_config.autoAttackOnLock
         && m_combatState.combatItemEquipped && !m_combatState.manualAimBlocked
         && m_combatState.hasLockTarget && m_combatState.targetInAutoAttackRange
-        && !m_primaryHeld && !m_secondaryHeld && !rightHeld && !manualLeftHeld
+        && !m_primaryHeld && !m_secondaryHeld && !manualRightHeld && !manualLeftHeld
         && now >= m_autoAttackSuppressUntilMs;
+
+    bool wantLeft = canAutoAttack && (m_combatState.primaryWeapon || !m_combatState.altWeapon);
+    bool wantRight = canAutoAttack && m_combatState.altWeapon;
 
     if (canAutoAttack && m_combatState.chargeWeaponEquipped) {
       if (m_chargeCycleStartMs == 0)
         m_chargeCycleStartMs = now;
       bool wantHold = ((now - m_chargeCycleStartMs) % 680) < 520;
-      setMouseOwner("autoAttack", MouseButton::Left, wantHold);
+      setMouseOwner("autoAttack", MouseButton::Left, wantLeft && wantHold);
+      setMouseOwner("autoAttackRight", MouseButton::Right, wantRight && wantHold);
+    } else if (canAutoAttack && m_combatState.semiAutoWeaponEquipped) {
+      if (m_chargeCycleStartMs == 0)
+        m_chargeCycleStartMs = now;
+      bool wantHold = ((now - m_chargeCycleStartMs) % 240) < 140;
+      setMouseOwner("autoAttack", MouseButton::Left, wantLeft && wantHold);
+      setMouseOwner("autoAttackRight", MouseButton::Right, wantRight && wantHold);
     } else {
       m_chargeCycleStartMs = 0;
-      setMouseOwner("autoAttack", MouseButton::Left, canAutoAttack);
+      setMouseOwner("autoAttack", MouseButton::Left, wantLeft);
+      setMouseOwner("autoAttackRight", MouseButton::Right, wantRight);
     }
 
     if (!locked && m_config.autoTurnWithMovement && m_config.revamped
@@ -2907,10 +2935,15 @@ private:
   }
 
   void setMouseOwner(String const& owner, MouseButton button, bool desired) {
+    bool isAutoAttackOwner = (owner == "autoAttack" || owner == "autoAttackRight");
     if (owner == "autoAttack" && button == MouseButton::Left)
       m_autoAttackMouseHeld = desired;
-    else if (desired && (button == MouseButton::Left || button == MouseButton::Right))
+    else if (owner == "autoAttackRight" && button == MouseButton::Right)
+      m_autoAttackRightHeld = desired;
+    else if (desired && (button == MouseButton::Left || button == MouseButton::Right)) {
       setMouseOwner("autoAttack", MouseButton::Left, false);
+      setMouseOwner("autoAttackRight", MouseButton::Right, false);
+    }
 
     String token = owner + ":" + MouseButtonNames.getRight(button);
 
@@ -2938,7 +2971,7 @@ private:
       } else {
         m_mouseHoldCounts.set(button, count - 1);
       }
-      if (owner != "autoAttack" && (button == MouseButton::Left || button == MouseButton::Right))
+      if (!isAutoAttackOwner && (button == MouseButton::Left || button == MouseButton::Right))
         m_autoAttackSuppressUntilMs = Time::monotonicMilliseconds() + 320;
     }
   }
@@ -3256,9 +3289,11 @@ private:
   int64_t m_manualAimUntilMs = 0;
   int64_t m_autoAttackSuppressUntilMs = 0;
   bool m_autoAttackMouseHeld = false;
+  bool m_autoAttackRightHeld = false;
   Vec2F m_smoothedLockScreenPos{};
   bool m_hasSmoothedLockPos = false;
   int64_t m_chargeCycleStartMs = 0;
+  int64_t m_aimSemiCycleStartMs = 0;
   bool m_manipulatorWheelActive = false;
   Vec2F m_manipulatorWheelAnchor{};
   int64_t m_lastHapticMs = 0;

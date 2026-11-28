@@ -238,7 +238,10 @@ struct MobileCombatState {
   Vec2F interactScreenPos;
   bool manualAimBlocked = false;
   bool combatItemEquipped = false;
+  bool primaryWeapon = false;
+  bool altWeapon = false;
   bool chargeWeaponEquipped = false;
+  bool semiAutoWeaponEquipped = false;
   bool buildingItemEquipped = false;
   bool buildPlaceBackground = false;
   bool manualTargetLocked = false;
