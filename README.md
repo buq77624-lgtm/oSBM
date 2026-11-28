@@ -24,7 +24,7 @@
 > [!WARNING]
 > **声明 / Disclaimer（AI 生成 · 个人学习交流）**
 >
-> 本项目基于上游 [RohanBhattacharyya/oSBM](https://github.com/RohanBhattacharyya/oSBM) 与 [OpenStarbound](https://github.com/OpenStarbound/OpenStarbound) 进行二次修改。**本项目由 AI 生成，本人不懂代码请见谅，仅适配了我自己的使用情况，主要作为个人学习交流用途**，不代表上游官方品质，也不保证长期维护或兼容所有设备。
+> 本项目基于上游 [RohanBhattacharyya/oSBM](https://github.com/RohanBhattacharyya/oSBM) 与 [OpenStarbound](https://github.com/OpenStarbound/OpenStarbound) 进行二次修改。**本项目由 Google DeepMind 的 AI 编程助手 Antigravity 协助生成与调试，本人不懂代码请见谅，仅适配了我自己的使用情况，主要作为个人学习交流用途**，不代表上游官方品质，也不保证长期维护或兼容所有设备。
 >
 > 本分支主要改动：
 > - **APK 下载**：可直接下载仓库内的 [星界边境-1.1-android-arm64-v8a.apk](apk/星界边境-1.1-android-arm64-v8a.apk)
