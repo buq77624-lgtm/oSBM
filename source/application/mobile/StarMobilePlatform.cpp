@@ -1899,6 +1899,7 @@ private:
     bool tabletDefaults = (state.touchLayout == MobileTouchLayout::Tablet);
     bool modernDefaults = (state.touchLayout != MobileTouchLayout::Legacy);
     state.touchConfig.tapToInteract = config.queryBool("touch.tapToInteract", tabletDefaults);
+    state.touchConfig.previewBeforeBuild = config.queryBool("touch.previewBeforeBuild", true);
     bool autoAimMigrated = config.queryBool("touch.autoAimMigratedV2", false);
     state.touchConfig.autoAimAssist = autoAimMigrated
         ? config.queryBool("touch.autoAimAssist", modernDefaults)
@@ -4159,6 +4160,10 @@ private:
     String tapInteractHint = launcherText("touchManager.tapToInteractHint",
         "In Touchpad mode (with single-tap set to None), tapping near a reachable chest or NPC opens it without swinging weapons; E also prefers nearby objects.");
     renderLauncherHint(tapInteractHint);
+    ImGui::Checkbox(launcherText("touchManager.previewBeforeBuild", "Preview before placing blocks / workbenches").utf8Ptr(), &state.touchConfig.previewBeforeBuild);
+    String previewBuildHint = launcherText("touchManager.previewBeforeBuildHint",
+        "Drag on screen to move the placement preview without dropping blocks immediately. Quick-tap or press L to place; hold L to paint continuously.");
+    renderLauncherHint(previewBuildHint);
     ImGui::Checkbox(launcherText("touchManager.autoAimAssist", "Soul-Knight auto-aim lock-on").utf8Ptr(), &state.touchConfig.autoAimAssist);
     if (state.touchConfig.autoAimAssist) {
       ImGui::Indent();
@@ -5369,6 +5374,7 @@ private:
         {"gyroInvertX", state.touchConfig.gyroInvertX},
         {"gyroInvertY", state.touchConfig.gyroInvertY},
         {"tapToInteract", state.touchConfig.tapToInteract},
+        {"previewBeforeBuild", state.touchConfig.previewBeforeBuild},
         {"autoAimAssist", state.touchConfig.autoAimAssist},
         {"autoAimMigratedV2", true},
         {"autoAimRange", state.touchConfig.autoAimRange},
@@ -5539,6 +5545,8 @@ private:
             {"gyroInvertX", state.touchConfig.gyroInvertX},
             {"gyroInvertY", state.touchConfig.gyroInvertY},
             {"tapToInteract", state.touchConfig.tapToInteract},
+            {"previewBeforeBuild", state.touchConfig.previewBeforeBuild},
+        {"previewBeforeBuild", state.touchConfig.previewBeforeBuild},
             {"autoAimAssist", state.touchConfig.autoAimAssist},
             {"autoAimRange", state.touchConfig.autoAimRange},
             {"autoTurnWithMovement", state.touchConfig.autoTurnWithMovement},
@@ -5779,6 +5787,7 @@ private:
         bool tabletDefaults = (touchLayout == MobileTouchLayout::Tablet);
         bool modernDefaults = (touchLayout != MobileTouchLayout::Legacy);
         touch.tapToInteract = cfg.queryBool("touch.tapToInteract", tabletDefaults);
+        touch.previewBeforeBuild = cfg.queryBool("touch.previewBeforeBuild", true);
         bool autoAimMigrated = cfg.queryBool("touch.autoAimMigratedV2", false);
         touch.autoAimAssist = autoAimMigrated
             ? cfg.queryBool("touch.autoAimAssist", modernDefaults)

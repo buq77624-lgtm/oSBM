@@ -441,3 +441,5 @@ status.allModCachesCleared=已清除全部 Mod 包的编译缓存。
 status.modPackCreated=已创建 Mod 包“{name}”。
 status.modPackRenamed=已将 Mod 包重命名为“{name}”。
 status.modPackDeleted=已删除 Mod 包“{name}”。
+touchManager.previewBeforeBuild=放置方块/工作台前先预览位置（防误触）
+touchManager.previewBeforeBuildHint=开启后，在屏幕空白处滑动仅移动放置虚影不直接放下；轻点屏幕或按 L 键即可确认放置，按住 L 键拖动可连续铺砖。

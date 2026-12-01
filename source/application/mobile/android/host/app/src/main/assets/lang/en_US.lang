@@ -441,3 +441,5 @@ status.allModCachesCleared=Cleared all compiled mod caches.
 status.modPackCreated=Created Mod Pack '{name}'.
 status.modPackRenamed=Renamed Mod Pack to '{name}'.
 status.modPackDeleted=Deleted Mod Pack '{name}'.
+touchManager.previewBeforeBuild=Preview before placing blocks / workbenches
+touchManager.previewBeforeBuildHint=Drag on screen to move the placement preview without dropping blocks immediately. Quick-tap or press L to place; hold L to paint continuously.

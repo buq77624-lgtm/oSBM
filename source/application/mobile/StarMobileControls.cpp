@@ -273,6 +273,7 @@ void applyTabletPresetConfig(MobileTouchConfig& config) {
   config.directionalAimRadiusScale = 1.45f;
   config.joystickAimCursorEnabled = true;
   config.tapToInteract = true;
+  config.previewBeforeBuild = true;
   config.autoAimAssist = true;
   config.autoAimRange = 16.0f;
   config.autoTurnWithMovement = true;
@@ -1624,6 +1625,7 @@ private:
     bool wheelMoved = false;
     Vec2F wheelAnchor;
     bool directBuildPaint = false;
+    bool previewBuildAim = false;
   };
 
   void hotbarSliderRect(MobileTouchElement const& element, Vec2F& outMin, Vec2F& outMax) const {
@@ -2033,14 +2035,29 @@ private:
       m_primaryFingerRawPos = pos;
       state.lastMotionMs = state.downTimeMs;
       if (m_combatState.buildingItemEquipped && m_gameplayActive && !m_interfaceObstructed) {
-        state.directBuildPaint = true;
-        m_primaryMouseHeld = false;
-        m_primaryTouchPos = pos;
-        m_manualAimUntilMs = state.downTimeMs + 900;
-        pulseHaptic(18, 175, 25);
-        emitMouseMove(m_primaryTouchPos);
-        setMouseOwner("directBuildPaint",
-            m_combatState.buildPlaceBackground ? MouseButton::Right : MouseButton::Left, true);
+        if (!m_config.previewBeforeBuild) {
+          state.directBuildPaint = true;
+          m_primaryMouseHeld = false;
+          m_primaryTouchPos = pos;
+          m_manualAimUntilMs = state.downTimeMs + 900;
+          pulseHaptic(18, 175, 25);
+          emitMouseMove(m_primaryTouchPos);
+          setMouseOwner("directBuildPaint",
+              m_combatState.buildPlaceBackground ? MouseButton::Right : MouseButton::Left, true);
+        } else {
+          state.previewBuildAim = true;
+          m_primaryMouseHeld = false;
+          m_manualAimUntilMs = state.downTimeMs + 900;
+          if (m_config.directTouchGestureMode == DirectTouchGestureMode::Touchpad) {
+            Vec2F cursorPos = m_hasCursorInputPosition ? toScreenSpace(m_cursorInputPosition) : canvasSize() * 0.5f;
+            state.touchpadAnchor = pos;
+            m_primaryTouchPos = cursorPos;
+            emitMouseMove(cursorPos);
+          } else {
+            m_primaryTouchPos = pos;
+            emitMouseMove(m_primaryTouchPos);
+          }
+        }
       } else {
         m_primaryMouseHeld = true;
         // Cursor tracking always happens regardless of what action is
@@ -2181,6 +2198,21 @@ private:
         m_primaryTouchPos = pos;
         emitMouseMove(m_primaryTouchPos);
         m_manualAimUntilMs = Time::monotonicMilliseconds() + 900;
+      } else if (ptr->previewBuildAim) {
+        int64_t now = Time::monotonicMilliseconds();
+        if (m_config.directTouchGestureMode == DirectTouchGestureMode::Touchpad) {
+          Vec2F delta = pos - ptr->touchpadAnchor;
+          int64_t dtMs = now - ptr->lastMotionMs;
+          ptr->touchpadAnchor = pos;
+          ptr->lastMotionMs = now;
+          if (delta.magnitudeSquared() > 4.0f)
+            m_manualAimUntilMs = now + 900;
+          moveRelativeCursor(delta, dtMs);
+        } else {
+          m_primaryTouchPos = pos;
+          emitMouseMove(m_primaryTouchPos);
+          m_manualAimUntilMs = now + 900;
+        }
       } else if (m_config.directTouchGestureMode == DirectTouchGestureMode::Touchpad) {
         int64_t now = Time::monotonicMilliseconds();
         Vec2F delta = pos - ptr->touchpadAnchor;
@@ -2244,12 +2276,22 @@ private:
         updateAimAttack();
         break;
       case FingerRole::Aim: {
-        bool doInteractTap = !ptr->directBuildPaint && tap && m_config.tapToInteract && m_interactTapHandler
+        bool doInteractTap = !ptr->directBuildPaint && !ptr->previewBuildAim && tap && m_config.tapToInteract && m_interactTapHandler
             && m_config.directTouchSingleAction.kind == MobileTouchActionKind::None
             && !m_primaryPausedForSecondary && !m_interfaceObstructed;
         if (ptr->directBuildPaint) {
           setMouseOwner("directBuildPaint", MouseButton::Left, false);
           setMouseOwner("directBuildPaint", MouseButton::Right, false);
+          m_primaryMouseHeld = false;
+        } else if (ptr->previewBuildAim) {
+          if (tap && !m_primaryPausedForSecondary && m_combatState.buildingItemEquipped && !m_interfaceObstructed) {
+            Vec2F placePos = (m_config.directTouchGestureMode == DirectTouchGestureMode::Touchpad)
+                ? (m_hasCursorInputPosition ? toScreenSpace(m_cursorInputPosition) : pos)
+                : pos;
+            pulseHaptic(18, 175, 25);
+            emitMouseMove(placePos);
+            emitMouseClick(placePos, m_combatState.buildPlaceBackground ? MouseButton::Right : MouseButton::Left);
+          }
           m_primaryMouseHeld = false;
         } else if (m_primaryMouseHeld) {
           // The cursor position was already kept in sync via emitMouseMove
@@ -2273,7 +2315,11 @@ private:
       }
       case FingerRole::SuppressedTap:
         if (tap) {
-          if (m_config.tapToInteract && m_interactTapHandler
+          if (m_combatState.buildingItemEquipped && m_config.previewBeforeBuild && !m_interfaceObstructed) {
+            pulseHaptic(18, 175, 25);
+            emitMouseMove(pos);
+            emitMouseClick(pos, m_combatState.buildPlaceBackground ? MouseButton::Right : MouseButton::Left);
+          } else if (m_config.tapToInteract && m_interactTapHandler
               && m_config.directTouchSingleAction.kind == MobileTouchActionKind::None
               && !m_interfaceObstructed) {
             if (m_interactTapHandler(toInputSpace(pos)))

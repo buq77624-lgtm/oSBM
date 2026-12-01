@@ -117,6 +117,7 @@ struct MobileTouchConfig {
   bool gyroInvertX = false;
   bool gyroInvertY = false;
   bool tapToInteract = false;
+  bool previewBeforeBuild = true;
   bool autoAimAssist = false;
   float autoAimRange = 16.0f;
   bool autoTurnWithMovement = false;
