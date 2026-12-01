@@ -1040,6 +1040,7 @@ public:
       if (obstructed) {
         setKeyOwner("touchBodyTech", m_dashKey, false);
         setMouseOwner("autoAttack", MouseButton::Left, false);
+        setMouseOwner("autoAttackRight", MouseButton::Right, false);
         m_dashActive = false;
         m_hotbarSliderElementId.clear();
         m_manualAimUntilMs = 0;
@@ -1056,7 +1057,8 @@ public:
       List<uint64_t> fingers;
       for (auto const& pair : m_fingers.pairs()) {
         auto element = findElement(pair.second.elementId);
-        if (!element || (obstructed && element->hideWhenWindowsOpen))
+        bool keepWheel = (pair.second.role == FingerRole::ActionButton && isWheelAction(pair.second.action));
+        if (!keepWheel && (!element || (obstructed && element->hideWhenWindowsOpen)))
           fingers.append(pair.first);
       }
       for (auto finger : fingers)
