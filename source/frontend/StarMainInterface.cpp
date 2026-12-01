@@ -380,11 +380,11 @@ void MainInterface::setMobileTargetSelectHandler(std::function<void(EntityId, bo
   m_mobileTargetSelectHandler = std::move(handler);
 }
 
-void MainInterface::setMobileTargetWheelConfig(bool enabled, Vec2F normPos, float size, bool vertical) {
+void MainInterface::setMobileTargetWheelConfig(bool enabled, Vec2F normPos, float size, int style) {
   m_mobileTargetWheelEnabled = enabled;
   m_mobileTargetWheelPos = Vec2F(std::clamp(normPos[0], 0.0f, 1.0f), std::clamp(normPos[1], 0.0f, 1.0f));
   m_mobileTargetWheelSize = std::clamp(size, 0.4f, 3.0f);
-  m_mobileTargetWheelVertical = vertical;
+  m_mobileTargetWheelStyle = std::clamp(style, 0, 2);
   if (!enabled)
     m_mobileTargetWheelPointerId.reset();
 }
@@ -2381,7 +2381,9 @@ List<MainInterface::MobileTargetMedallion> MainInterface::mobileTargetWheelLayou
   float spacing = medRadius * 2.38f;
   float badgeH = std::clamp(8.5f * unitScale, 10.0f, medRadius * 0.72f);
   float badgeGap = std::clamp(2.5f * unitScale, 2.5f, medRadius * 0.25f);
-  bool vertical = m_mobileTargetWheelVertical;
+  int style = m_mobileTargetWheelStyle;
+  bool vertical = (style == 1);
+  bool grid = (style == 2);
 
   auto badgeSizeFor = [&](MobileLockCandidate const& cand) {
     float bw = std::clamp((cand.isHostile ? 23.0f : 14.0f) * unitScale, cand.isHostile ? 26.0f : 16.0f, medRadius * 2.15f);
@@ -2390,16 +2392,30 @@ List<MainInterface::MobileTargetMedallion> MainInterface::mobileTargetWheelLayou
 
   // Offsets of each medallion relative to the group center.
   List<Vec2F> offsets;
-  float half = (float)(count - 1) * 0.5f;
-  for (size_t i = 0; i < count; ++i) {
-    float t = ((float)i - half) * spacing;
-    // Vertical columns list the first candidate at the top.
-    offsets.append(vertical ? Vec2F(0.0f, -t) : Vec2F(t, 0.0f));
+  if (grid) {
+    size_t cols = count > 1 ? 2 : 1;
+    size_t rows = (count + cols - 1) / cols;
+    float colSpacing = std::max(spacing * 1.15f, medRadius * 2.55f);
+    float rowSpacing = medRadius * 2.25f + badgeGap + badgeH;
+    float halfCol = (float)(cols - 1) * 0.5f;
+    float halfRow = (float)(rows - 1) * 0.5f;
+    for (size_t i = 0; i < count; ++i) {
+      size_t col = i % cols;
+      size_t row = i / cols;
+      offsets.append(Vec2F(((float)col - halfCol) * colSpacing, (halfRow - (float)row) * rowSpacing));
+    }
+  } else {
+    float half = (float)(count - 1) * 0.5f;
+    for (size_t i = 0; i < count; ++i) {
+      float t = ((float)i - half) * spacing;
+      // Vertical columns list the first candidate at the top.
+      offsets.append(vertical ? Vec2F(0.0f, -t) : Vec2F(t, 0.0f));
+    }
   }
 
   auto badgeCenterFor = [&](Vec2F const& medCenter, Vec2F const& badgeSize) {
-    // Horizontal rows tag underneath; vertical columns tag to the left so tags
-    // never overlap the next medallion.
+    // Horizontal rows & 2-col grids tag underneath; vertical columns tag to the left
+    // so tags never overlap the next medallion.
     if (vertical)
       return medCenter + Vec2F(-medRadius - badgeGap - badgeSize[0] * 0.5f, 0.0f);
     return medCenter + Vec2F(0.0f, -medRadius - badgeGap - badgeSize[1] * 0.5f);

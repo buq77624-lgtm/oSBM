@@ -208,6 +208,8 @@ struct MobileTouchElement {
   bool dragToAim = false;
   // For HotbarSlider elements: lays out slots 1-6 vertically instead of horizontally.
   bool vertical = false;
+  // For TargetWheel elements: 0 = Horizontal, 1 = Vertical, 2 = 2-Column Grid.
+  int targetWheelStyle = 0;
 };
 
 struct MobileGamepadBinding {

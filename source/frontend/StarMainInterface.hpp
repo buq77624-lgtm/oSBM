@@ -97,7 +97,7 @@ public:
   void setMobileTargetSelectHandler(std::function<void(EntityId, bool)> handler);
   // Placement of the in-game Target Lock wheel (normPos is in top-down
   // normalized touch-layout coordinates, as edited in the touch preview).
-  void setMobileTargetWheelConfig(bool enabled, Vec2F normPos, float size, bool vertical);
+  void setMobileTargetWheelConfig(bool enabled, Vec2F normPos, float size, int style);
 
   // Last non-essential custom bar slot held by the player, restored by the
   // Matter Manipulator wheel's "Holster" hub.
@@ -399,7 +399,7 @@ private:
   bool m_mobileTargetWheelEnabled = true;
   Vec2F m_mobileTargetWheelPos{0.76f, 0.15f};
   float m_mobileTargetWheelSize = 1.0f;
-  bool m_mobileTargetWheelVertical = false;
+  int m_mobileTargetWheelStyle = 0;
 
   bool m_buildingHudVisible = false;
   bool m_buildPlaceBackground = false;

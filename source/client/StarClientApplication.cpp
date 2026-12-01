@@ -98,7 +98,7 @@ void setMobileManipulatorWheelCallback(std::function<void(bool, bool, bool, Vec2
 bool mobileAutoAimEnabled();
 float mobileAutoAimRange();
 bool mobileHideTopRightHud();
-void getMobileTargetWheelPlacement(bool& enabled, Vec2F& normPos, float& size, bool& vertical);
+void getMobileTargetWheelPlacement(bool& enabled, Vec2F& normPos, float& size, int& style);
 void triggerMobileHaptic(int durationMs, int amplitude);
 void requestMobileCursorSnap(Vec2F const& gameCanvasPos);
 #endif
@@ -2373,9 +2373,9 @@ void ClientApplication::updateRunning(float dt) {
     bool twEnabled = true;
     Vec2F twNormPos{0.76f, 0.15f};
     float twSize = 1.0f;
-    bool twVertical = false;
-    getMobileTargetWheelPlacement(twEnabled, twNormPos, twSize, twVertical);
-    m_mainInterface->setMobileTargetWheelConfig(twEnabled, twNormPos, twSize, twVertical);
+    int twStyle = 0;
+    getMobileTargetWheelPlacement(twEnabled, twNormPos, twSize, twStyle);
+    m_mainInterface->setMobileTargetWheelConfig(twEnabled, twNormPos, twSize, twStyle);
 
     if (int visibility = takeMobileHudVisibilityRequest())
       m_mainInterface->setHudVisible(visibility > 0);
@@ -2386,7 +2386,11 @@ void ClientApplication::updateRunning(float dt) {
         m_mainInterface->setLastCustomBarIndex(*customIdx);
       }
     }
-    setMobileInterfaceState(m_mainInterface->windowsOpen() || m_mainInterface->escapeDialogOpen(),
+    bool uiObstructed = m_mainInterface->windowsOpen()
+        || m_mainInterface->escapeDialogOpen()
+        || m_mainInterface->actionWheelOpen()
+        || m_mainInterface->mmWheelOpen();
+    setMobileInterfaceState(uiObstructed,
         m_player->inventory()->customBarGroup(), hotbarSlot, m_player->facingDirection() == Direction::Left);
 
     Vec2F playerScreenPos{};
@@ -2599,16 +2603,22 @@ void ClientApplication::updateRunning(float dt) {
       if (m_prevMobileAutoAimOn && !autoAimOn)
         m_manualLockTarget = NullEntityId;
       m_prevMobileAutoAimOn = autoAimOn;
-      bool needWheelScan = twEnabled && !m_mainInterface->windowsOpen() && !m_mainInterface->escapeDialogOpen();
-      bool needAutoAim = (autoAimOn || m_manualLockTarget != NullEntityId) && combatItemEquipped && !manualAimBlocked;
+      bool needWheelScan = twEnabled && !uiObstructed;
+      bool needAutoAim = (autoAimOn || m_manualLockTarget != NullEntityId) && combatItemEquipped && !manualAimBlocked && !uiObstructed;
 
       struct HostileEntry {
         DamageBarEntityPtr entity;
         Vec2F relTargetPos;
         float dist;
+        float score;
       };
+      static uint64_t s_wheelScanTick = 0;
+      ++s_wheelScanTick;
+      bool runFullWheelScan = needWheelScan && (needAutoAim || (s_wheelScanTick % 3 == 0));
+
       List<HostileEntry> visibleHostiles;
-      if (needWheelScan || (needAutoAim && !manualTargetEntity)) {
+      if (runFullWheelScan || (needAutoAim && !manualTargetEntity)) {
+        float facingSign = (m_player->facingDirection() == Direction::Right) ? 1.0f : -1.0f;
         RectF queryBox(playerPos - Vec2F::filled(maxRange), playerPos + Vec2F::filled(maxRange));
         for (auto const& entity : world->query<DamageBarEntity>(queryBox)) {
           if (!isValidHostile(entity))
@@ -2623,10 +2633,15 @@ void ClientApplication::updateRunning(float dt) {
             continue;
           if (!hasAutoAimLos(playerPos, relTargetPos))
             continue;
-          visibleHostiles.append(HostileEntry{entity, relTargetPos, dist});
+          float score = dist;
+          if (diff[0] * facingSign >= -0.5f)
+            score -= 2.2f;
+          if (entity->damageBar() == DamageBarType::Special)
+            score -= 3.5f;
+          visibleHostiles.append(HostileEntry{entity, relTargetPos, dist, score});
         }
         std::sort(visibleHostiles.begin(), visibleHostiles.end(), [](HostileEntry const& a, HostileEntry const& b) {
-          return a.dist < b.dist;
+          return a.score < b.score;
         });
       }
 
@@ -2676,7 +2691,7 @@ void ClientApplication::updateRunning(float dt) {
               chosenDist = bestVisible.dist;
               m_autoAimLosGraceUntilMs = nowMs + 350;
             } else if (bestVisible.entity->entityId() != currentLocked->entityId()
-                && bestVisible.dist + 1.5f < currentLockedDist) {
+                && bestVisible.dist + 2.5f < currentLockedDist) {
               chosenTarget = bestVisible.entity;
               chosenWorldPos = bestVisible.relTargetPos;
               chosenDist = bestVisible.dist;
@@ -2708,7 +2723,30 @@ void ClientApplication::updateRunning(float dt) {
         m_autoAimLosGraceUntilMs = 0;
       }
 
-      if (needWheelScan) {
+      if (runFullWheelScan) {
+        struct CachedPortrait {
+          int64_t expireMs = 0;
+          List<Drawable> drawables;
+        };
+        static HashMap<EntityId, CachedPortrait> s_portraitCache;
+        static int64_t s_nextPortraitPruneMs = 0;
+        if (nowMs >= s_nextPortraitPruneMs) {
+          s_nextPortraitPruneMs = nowMs + 3000;
+          for (auto it = s_portraitCache.begin(); it != s_portraitCache.end();) {
+            if (it->second.expireMs <= nowMs)
+              it = s_portraitCache.erase(it);
+            else
+              ++it;
+          }
+        }
+        auto cachedPortraitFor = [&](EntityId id, function<List<Drawable>()> const& builder) -> List<Drawable> {
+          if (auto cached = s_portraitCache.ptr(id); cached && cached->expireMs > nowMs)
+            return cached->drawables;
+          List<Drawable> built = builder();
+          s_portraitCache[id] = CachedPortrait{nowMs + 500, built};
+          return built;
+        };
+
         List<HostileEntry> wheelHostiles;
         size_t maxHostiles = 4;
         for (auto const& entry : visibleHostiles) {
@@ -2726,9 +2764,9 @@ void ClientApplication::updateRunning(float dt) {
           }
           if (!foundManual) {
             if (wheelHostiles.size() >= maxHostiles)
-              wheelHostiles.last() = HostileEntry{manualTargetEntity, manualTargetWorldPos, manualTargetDist};
+              wheelHostiles.last() = HostileEntry{manualTargetEntity, manualTargetWorldPos, manualTargetDist, manualTargetDist};
             else
-              wheelHostiles.append(HostileEntry{manualTargetEntity, manualTargetWorldPos, manualTargetDist});
+              wheelHostiles.append(HostileEntry{manualTargetEntity, manualTargetWorldPos, manualTargetDist, manualTargetDist});
           }
         }
 
@@ -2742,7 +2780,9 @@ void ClientApplication::updateRunning(float dt) {
           cand.healthRatio = std::clamp(entry.entity->health() / std::max(1.0f, entry.entity->maxHealth()), 0.0f, 1.0f);
           cand.distance = entry.dist;
           cand.label = entry.entity->name();
-          cand.portrait = entry.entity->portrait(PortraitMode::Full);
+          cand.portrait = cachedPortraitFor(cand.entityId, [&]() {
+            return entry.entity->portrait(PortraitMode::Full);
+          });
           wheelCandidates.append(std::move(cand));
         }
 
@@ -2786,18 +2826,23 @@ void ClientApplication::updateRunning(float dt) {
           cand.distance = entry.dist;
           if (auto obj = as<Object>(entry.entity)) {
             cand.label = obj->shortDescription();
-            cand.portrait = obj->cursorHintDrawables();
+            cand.portrait = cachedPortraitFor(cand.entityId, [&]() {
+              return obj->cursorHintDrawables();
+            });
           } else {
             cand.label = entry.entity->name();
-            if (auto pe = as<PortraitEntity>(entry.entity))
-              cand.portrait = pe->portrait(PortraitMode::Full);
+            if (auto pe = as<PortraitEntity>(entry.entity)) {
+              cand.portrait = cachedPortraitFor(cand.entityId, [&]() {
+                return pe->portrait(PortraitMode::Full);
+              });
+            }
           }
           wheelCandidates.append(std::move(cand));
           ++addedInteracts;
         }
 
         m_mainInterface->setMobileTargetWheelCandidates(std::move(wheelCandidates));
-      } else {
+      } else if (!needWheelScan) {
         m_mainInterface->setMobileTargetWheelCandidates({});
       }
     } else {

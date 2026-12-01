@@ -660,6 +660,7 @@ Json jsonFromTouchElement(MobileTouchElement const& element) {
     {"hideWhenWindowsOpen", element.hideWhenWindowsOpen},
     {"dragToAim", element.dragToAim},
     {"vertical", element.vertical},
+    {"targetWheelStyle", element.targetWheelStyle},
     {"id", element.id},
     {"label", element.label},
     {"kind", elementKindName(element.kind)},
@@ -687,6 +688,9 @@ MobileTouchElement touchElementFromJson(Json const& json, MobileTouchElement def
   def.hideWhenWindowsOpen = json.getBool("hideWhenWindowsOpen", def.hideWhenWindowsOpen);
   def.dragToAim = json.getBool("dragToAim", def.dragToAim);
   def.vertical = json.getBool("vertical", def.vertical);
+  def.targetWheelStyle = std::clamp((int)json.getInt("targetWheelStyle", def.vertical ? 1 : 0), 0, 2);
+  if (def.kind == MobileTouchElementKind::TargetWheel)
+    def.vertical = (def.targetWheelStyle == 1);
   def.id = json.getString("id", def.id);
   def.label = json.getString("label", def.label);
   def.kind = elementKindFromName(json.getString("kind", elementKindName(def.kind)));

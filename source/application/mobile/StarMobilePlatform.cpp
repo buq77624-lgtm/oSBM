@@ -203,7 +203,7 @@ struct MobileTargetWheelPlacement {
   bool enabled = true;
   Vec2F normPos{0.76f, 0.15f};
   float size = 1.0f;
-  bool vertical = false;
+  int style = 0;
 };
 std::mutex g_mobileTargetWheelMutex;
 MobileTargetWheelPlacement g_mobileTargetWheelPlacement;
@@ -231,7 +231,7 @@ void syncMobileTouchElementsBridgeState(std::vector<MobileTouchElement> const& e
       placement.enabled = element.enabled;
       placement.normPos = element.position;
       placement.size = std::clamp(element.size, 0.45f, 2.4f);
-      placement.vertical = element.vertical;
+      placement.style = std::clamp(element.targetWheelStyle, 0, 2);
       break;
     }
   }
@@ -307,12 +307,12 @@ void setMobileManipulatorWheelCallback(std::function<void(bool, bool, bool, Vec2
 bool mobileAutoAimEnabled() { return g_mobileAutoAimRuntimeActive.load(std::memory_order_relaxed); }
 float mobileAutoAimRange() { return g_mobileAutoAimRange.load(std::memory_order_relaxed); }
 bool mobileHideTopRightHud() { return g_mobileHideTopRightHud.load(std::memory_order_relaxed); }
-void getMobileTargetWheelPlacement(bool& enabled, Vec2F& normPos, float& size, bool& vertical) {
+void getMobileTargetWheelPlacement(bool& enabled, Vec2F& normPos, float& size, int& style) {
   std::lock_guard<std::mutex> lock(g_mobileTargetWheelMutex);
   enabled = g_mobileTargetWheelPlacement.enabled;
   normPos = g_mobileTargetWheelPlacement.normPos;
   size = g_mobileTargetWheelPlacement.size;
-  vertical = g_mobileTargetWheelPlacement.vertical;
+  style = g_mobileTargetWheelPlacement.style;
 }
 void requestMobileCursorSnap(Vec2F const& gameCanvasPos) {
   std::lock_guard<std::mutex> lock(g_mobileCursorSnapMutex);
@@ -3218,11 +3218,18 @@ private:
       hitHalfW = element.vertical ? halfThick : halfLen;
       hitHalfH = element.vertical ? halfLen : halfThick;
     } else if (element.kind == MobileTouchElementKind::TargetWheel) {
-      float maxLen = element.vertical ? canvasSize.y * 0.28f : canvasSize.x * 0.24f;
-      float halfLen = std::clamp(radius * 1.75f, baseRadius * 0.85f, std::max(baseRadius * 0.85f, maxLen));
-      float halfThick = radius * 0.52f;
-      hitHalfW = element.vertical ? halfThick : halfLen;
-      hitHalfH = element.vertical ? halfLen : halfThick;
+      int style = std::clamp(element.targetWheelStyle, 0, 2);
+      if (style == 2) {
+        hitHalfW = std::clamp(radius * 1.15f, baseRadius * 0.75f, canvasSize.x * 0.18f);
+        hitHalfH = std::clamp(radius * 1.15f, baseRadius * 0.75f, canvasSize.y * 0.20f);
+      } else {
+        bool vert = (style == 1);
+        float maxLen = vert ? canvasSize.y * 0.28f : canvasSize.x * 0.24f;
+        float halfLen = std::clamp(radius * 1.75f, baseRadius * 0.85f, std::max(baseRadius * 0.85f, maxLen));
+        float halfThick = radius * 0.52f;
+        hitHalfW = vert ? halfThick : halfLen;
+        hitHalfH = vert ? halfLen : halfThick;
+      }
     }
 
     ImGui::SetCursorScreenPos(ImVec2(center.x - hitHalfW, center.y - hitHalfH));
@@ -3271,19 +3278,30 @@ private:
       draw->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
       ImVec2 p0(center.x - hitHalfW, center.y - hitHalfH);
       ImVec2 p1(center.x + hitHalfW, center.y + hitHalfH);
-      float pillSpan = element.vertical ? std::max(1.0f, hitHalfW * 2.0f) : std::max(1.0f, hitHalfH * 2.0f);
-      float rounding = pillSpan * 0.38f;
+      int style = std::clamp(element.targetWheelStyle, 0, 2);
+      bool vert = (style == 1);
+      float pillSpan = style == 2
+          ? std::max(1.0f, std::min(hitHalfW, hitHalfH))
+          : (vert ? std::max(1.0f, hitHalfW * 2.0f) : std::max(1.0f, hitHalfH * 2.0f));
+      float rounding = pillSpan * 0.34f;
       draw->AddRectFilled(p0, p1, IM_COL32(16, 22, 34, (int)(195.0f * op)), rounding);
       ImU32 border = index == state.selectedTouchElement
           ? IM_COL32(255, 222, 118, 255)
           : IM_COL32(198, 218, 240, (int)(205.0f * op));
       draw->AddRect(p0, p1, border, rounding, 0, index == state.selectedTouchElement ? std::max(2.5f, thickness) : std::max(1.5f, thickness));
-      float medR = pillSpan * 0.30f;
+      float medR = style == 2 ? pillSpan * 0.32f : pillSpan * 0.30f;
       for (int m = 0; m < 4; ++m) {
-        float t = ((float)m + 0.5f) / 4.0f;
-        ImVec2 mc = element.vertical
-            ? ImVec2(center.x, p0.y + (p1.y - p0.y) * t)
-            : ImVec2(p0.x + (p1.x - p0.x) * t, center.y);
+        ImVec2 mc;
+        if (style == 2) {
+          float tx = ((float)(m % 2) + 0.5f) / 2.0f;
+          float ty = ((float)(m / 2) + 0.5f) / 2.0f;
+          mc = ImVec2(p0.x + (p1.x - p0.x) * tx, p0.y + (p1.y - p0.y) * ty);
+        } else {
+          float t = ((float)m + 0.5f) / 4.0f;
+          mc = vert
+              ? ImVec2(center.x, p0.y + (p1.y - p0.y) * t)
+              : ImVec2(p0.x + (p1.x - p0.x) * t, center.y);
+        }
         ImU32 ringCol = (m == 0)
             ? IM_COL32(255, 214, 92, (int)(240.0f * op))
             : (m == 3 ? IM_COL32(96, 226, 255, (int)(225.0f * op)) : IM_COL32(238, 92, 92, (int)(210.0f * op)));
@@ -3592,12 +3610,53 @@ private:
       String selectedLabel = localizedTouchElementLabel(selected);
       ImGui::Text("%s: %s", launcherText("touchPreview.selectedLabel", "Selected").utf8Ptr(), selectedLabel.utf8Ptr());
       ImGui::SliderFloat(launcherText("touchPreview.selectedSize", "Selected size").utf8Ptr(), &selected.size, 0.45f, 2.4f);
+      auto targetWheelControls = [&](MobileTouchElement& tw) {
+        int style = std::clamp(tw.targetWheelStyle, 0, 2);
+        String styleLabels[3] = {
+          launcherText("touchPreview.twStyleHorizontal", "Horizontal row"),
+          launcherText("touchPreview.twStyleVertical", "Vertical column"),
+          launcherText("touchPreview.twStyleGrid", "2-column grid")
+        };
+        if (ImGui::BeginCombo(launcherText("touchPreview.twStyle", "Wheel layout").utf8Ptr(), styleLabels[style].utf8Ptr())) {
+          for (int s = 0; s < 3; ++s) {
+            bool isSel = (style == s);
+            if (ImGui::Selectable(styleLabels[s].utf8Ptr(), isSel)) {
+              tw.targetWheelStyle = s;
+              tw.vertical = (s == 1);
+            }
+            if (isSel)
+              ImGui::SetItemDefaultFocus();
+          }
+          ImGui::EndCombo();
+        }
+        struct TwPreset {
+          char const* key;
+          char const* fallback;
+          Vec2F pos;
+        };
+        static TwPreset const presets[] = {
+          {"touchPreview.posTopLeft", "Top-Left", {0.20f, 0.14f}},
+          {"touchPreview.posTopCenter", "Top-Mid", {0.50f, 0.14f}},
+          {"touchPreview.posTopRight", "Top-Right", {0.78f, 0.14f}},
+          {"touchPreview.posLeft", "Left", {0.10f, 0.48f}},
+          {"touchPreview.posRight", "Right", {0.90f, 0.48f}},
+          {"touchPreview.posBottom", "Bottom", {0.50f, 0.84f}},
+        };
+        ImGui::TextDisabled("%s", launcherText("touchPreview.quickPosition", "Quick snap:").utf8Ptr());
+        for (int p = 0; p < (int)(sizeof(presets) / sizeof(presets[0])); ++p) {
+          if (p % 3 != 0)
+            ImGui::SameLine();
+          if (ImGui::SmallButton(launcherText(presets[p].key, presets[p].fallback).utf8Ptr()))
+            tw.position = presets[p].pos;
+        }
+      };
+
       if (selected.kind == MobileTouchElementKind::PerformanceCounter)
         perfCounterModeCombo(selected.perfCounterMode);
       else if (selected.kind == MobileTouchElementKind::HotbarSlider && !state.touchPreviewEditExpanded)
         ImGui::Checkbox(launcherText("touchPreview.verticalSlider", "Vertical slider").utf8Ptr(), &selected.vertical);
       else if (selected.kind == MobileTouchElementKind::TargetWheel && !state.touchPreviewEditExpanded)
-        ImGui::Checkbox(launcherText("touchPreview.verticalLayout", "Vertical layout").utf8Ptr(), &selected.vertical);
+        targetWheelControls(selected);
 
       if (state.touchPreviewEditExpanded) {
         ImGui::Separator();
@@ -3618,7 +3677,7 @@ private:
           ImGui::Checkbox(launcherText("touchPreview.verticalSlider", "Vertical slider").utf8Ptr(), &selected.vertical);
         } else if (selected.kind == MobileTouchElementKind::TargetWheel) {
           ImGui::Checkbox(launcherText("touchPreview.hideWhenWindowsOpen", "Hide when windows open").utf8Ptr(), &selected.hideWhenWindowsOpen);
-          ImGui::Checkbox(launcherText("touchPreview.verticalLayout", "Vertical layout").utf8Ptr(), &selected.vertical);
+          targetWheelControls(selected);
         }
       }
       ImGui::PopID();
@@ -4273,7 +4332,24 @@ private:
                 "Tap or slide across slots 1-6 to quickly switch equipment. Supports horizontal or vertical layout and custom size/position.");
             renderLauncherHint(sliderHint);
           } else if (element.kind == MobileTouchElementKind::TargetWheel) {
-            ImGui::Checkbox(launcherText("touchPreview.verticalLayout", "Vertical layout").utf8Ptr(), &element.vertical);
+            int style = std::clamp(element.targetWheelStyle, 0, 2);
+            String styleLabels[3] = {
+              launcherText("touchPreview.twStyleHorizontal", "Horizontal row"),
+              launcherText("touchPreview.twStyleVertical", "Vertical column"),
+              launcherText("touchPreview.twStyleGrid", "2-column grid")
+            };
+            if (ImGui::BeginCombo(launcherText("touchPreview.twStyle", "Wheel layout").utf8Ptr(), styleLabels[style].utf8Ptr())) {
+              for (int s = 0; s < 3; ++s) {
+                bool isSel = (style == s);
+                if (ImGui::Selectable(styleLabels[s].utf8Ptr(), isSel)) {
+                  element.targetWheelStyle = s;
+                  element.vertical = (s == 1);
+                }
+                if (isSel)
+                  ImGui::SetItemDefaultFocus();
+              }
+              ImGui::EndCombo();
+            }
             ImGui::Checkbox(launcherText("touchPreview.hideWhenWindowsOpen", "Hide when windows open").utf8Ptr(), &element.hideWhenWindowsOpen);
             String targetWheelHint = launcherText("touchManager.targetWheelHint",
                 "Shows portrait medallions for nearby enemies and interactables while Auto-Aim is active.");
